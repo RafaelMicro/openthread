@@ -30,7 +30,9 @@ void otPlatReset(otInstance* aInstance) {
     wdt_config_tick_t wdt_cfg_ticks;
 
     wdt_mode.int_enable = 0;
+	#if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
     wdt_mode.reset_enable = 1;
+	#endif
     wdt_mode.lock_enable = 1;
     wdt_mode.prescale = WDT_PRESCALE_32;
 
