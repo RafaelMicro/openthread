@@ -173,6 +173,29 @@ void ot_uartLog(const char* fmt, va_list argp);
 
 void ot_alarmInit(void);
 
+/* Radio clock drift compensation (ot_alarm.c, OT_PORT_RTC_PPB): ppb > 0 =
+ * the radio RTC runs fast. OpenThread only sees corrected time. */
+uint32_t otPortRtcRawToCor(uint32_t raw);
+uint32_t otPortRtcCorToRaw(uint32_t cor);
+uint32_t otPortRtcRawNow(void);
+int32_t  otPortRtcPpbGet(void);
+void     otPortRtcPpbSet(int32_t ppb);
+/* The time spent in low power has its own rate: otPortRtcSleepNote() is told
+ * every sleep right after the wake-up. otPortRtcSleepUs(): total time asleep
+ * so far (us, wraps). */
+int32_t  otPortRtcSleepPpbGet(void);
+void     otPortRtcSleepPpbSet(int32_t ppb);
+void     otPortRtcSleepNote(uint32_t us);
+uint32_t otPortRtcSleepUs(void);
+
+/* True while ot_radio.c runs the security step of a timed CSL IE frame; the
+ * AES port then reads the radio clock before every block (see ot_radio.c). */
+extern volatile bool otPortCslIeTxEncrypting;
+/* the microsecond alarm OpenThread asked for last (debug, "csltime wake"):
+ * its fire time, how many times SLOWTIMER1 was armed for it (an early wake-up
+ * re-arms it), and whether the last arming stayed awake (no idle sleep) */
+void     ot_alarmMicroDebug(uint32_t* target, uint8_t* arms, bool* last_awake);
+
 /****************************************************************************/ /**
  * @brief  Handle alarm timer task.
  *

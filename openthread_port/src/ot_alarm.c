@@ -36,6 +36,9 @@
 #include "mcu.h"
 #include "timer.h"
 #include "sysctrl.h"
+#if (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1)
+#include "hosal_lpm.h"
+#endif
 
 static TimerHandle_t otAlarm_timerHandle = NULL;
 static uint32_t otAlarm_offset = 0xFFFFFFF;
@@ -45,19 +48,240 @@ static uint32_t otAlarm_offset = 0xFFFFFFF;
 #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
     #define ALARM_MICRO_SEC_TO_TIMER_TICK(n)                                        \
         ((uint32_t)((((uint64_t)(n)) + 12ULL) / 25ULL))
-#elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+#elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
     #define ALARM_MICRO_SEC_TO_TIMER_TICK(n)                                        \
         ((uint32_t)((((uint64_t)(n) * 4ULL) + 62ULL) / 125ULL))
 #endif
 #define ALRAM_SLEEP_WAKE_UP_COST_MS   (3ul)
 #endif
 
+/* The microsecond alarm runs from the slow RC timer and fires late. Arm long
+ * waits this much early; OpenThread re-arms for the rest. 0 = off. */
+#ifndef OT_PORT_US_ALARM_EARLY_PERMILLE
+#define OT_PORT_US_ALARM_EARLY_PERMILLE 0
+#endif
+#ifndef OT_PORT_US_ALARM_EARLY_FIXED_US
+#define OT_PORT_US_ALARM_EARLY_FIXED_US 0
+#endif
+#define OT_PORT_US_ALARM_EARLY_MIN_US 2000
+
+/* A microsecond alarm due within this many us keeps the MCU awake: sleeping
+ * through a short wait costs more than staying awake. 0 = off. */
+/* An alarm the MCU stays awake for is handled this much after its time
+ * (interrupt, OT task; "csltime wake" late: 320-360 us, 2026-12-18): arm it
+ * that much earlier. 0 = off. */
+#ifndef OT_PORT_US_ALARM_AWAKE_LATE_US
+#define OT_PORT_US_ALARM_AWAKE_LATE_US 0
+#endif
+
+#ifndef OT_PORT_US_ALARM_STAY_AWAKE_US
+#define OT_PORT_US_ALARM_STAY_AWAKE_US 0
+#endif
+#if (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1) && (OT_PORT_US_ALARM_STAY_AWAKE_US > 0)
+#define OT_ALARM_SLEEP_MASK HOSAL_LOW_POWER_MASK_BIT_RVD6
+static void ot_alarmStayAwake(bool awake) {
+    hosal_lpm_ioctrl(awake ? HOSAL_LPM_MASK : HOSAL_LPM_UNMASK, OT_ALARM_SLEEP_MASK);
+}
+#else
+#define ot_alarmStayAwake(awake) ((void)0)
+#endif
+
+/* SLOWTIMER1 self-calibration (RT584): the timer is not exactly 32 kHz, so
+ * each alarm that fired is a sample, ticks loaded (x) against radio time
+ * passed (y = L + x * slope). 0 = off (the fixed conversion). */
+#ifndef OT_PORT_SLOWTIMER_SELF_CAL
+#define OT_PORT_SLOWTIMER_SELF_CAL 0
+#endif
+#if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1) && (OT_PORT_SLOWTIMER_SELF_CAL == 1) && \
+    (defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301))
+#define SLOWCAL 1
+#define SLOWCAL_NOMINAL   31.25    /* us per tick at 32 kHz (the old 4/125) */
+#define SLOWCAL_LIMIT     0.01     /* accepted range: nominal +-1 % */
+#define SLOWCAL_OUTLIER   0.005    /* a sample further than 0.5 % is dropped */
+#define SLOWCAL_MIN_US    200000UL /* shorter alarms are not samples */
+#define SLOWCAL_APPLY_N   8        /* samples before the estimate is used */
+#define SLOWCAL_ALPHA     (1.0 / 16)
+
+static double   s_cal_slope = SLOWCAL_NOMINAL; /* us per tick */
+static double   s_cal_fixed = 500;             /* L, us */
+static double   s_cal_mx, s_cal_my, s_cal_mxx, s_cal_mxy;
+static uint32_t s_cal_n;
+static uint32_t s_arm_rtc, s_arm_ticks;
+static bool     s_arm_valid;
+static volatile bool s_cal_fired;
+
+/* sleeps: the alarm goes through idle sleep; only then is the fixed delay L
+ * (it holds the wake-up) taken off. */
+static uint32_t slowcal_ticks(uint32_t us, bool sleeps) {
+    if (s_cal_n < SLOWCAL_APPLY_N) {
+        return (uint32_t)((((uint64_t)us) * 4ULL + 62ULL) / 125ULL);
+    }
+    double t = ((double)us - (sleeps ? s_cal_fixed : 0.0)) / s_cal_slope + 0.5;
+    return t < 1.0 ? 1U : (uint32_t)t;
+}
+
+/* called in the OT task when the microsecond alarm event is handled */
+static void slowcal_sample(void) {
+    if (!s_arm_valid || !s_cal_fired) {
+        return;
+    }
+    s_arm_valid = false;
+    s_cal_fired = false;
+
+    double x = (double)s_arm_ticks;
+    double y = (double)(uint32_t)(otPlatTimeGet() - s_arm_rtc);
+    if (x * SLOWCAL_NOMINAL < SLOWCAL_MIN_US) {
+        return;
+    }
+    double r = (y - s_cal_fixed) / x;
+    double tol = s_cal_n < SLOWCAL_APPLY_N ? SLOWCAL_LIMIT : SLOWCAL_OUTLIER;
+    if (r < SLOWCAL_NOMINAL * (1 - SLOWCAL_LIMIT) || r > SLOWCAL_NOMINAL * (1 + SLOWCAL_LIMIT) ||
+        (s_cal_n > 0 && (r - s_cal_slope > s_cal_slope * tol || s_cal_slope - r > s_cal_slope * tol))) {
+        return;
+    }
+    double a = s_cal_n == 0 ? 1.0 : (s_cal_n < 16 ? 1.0 / (s_cal_n + 1) : SLOWCAL_ALPHA);
+    s_cal_slope += a * (r - s_cal_slope);
+    s_cal_mx  += a * (x - s_cal_mx);
+    s_cal_my  += a * (y - s_cal_my);
+    s_cal_mxx += a * (x * x - s_cal_mxx);
+    s_cal_mxy += a * (x * y - s_cal_mxy);
+    s_cal_n++;
+    /* the fixed part only when the alarm lengths differ enough to tell it */
+    double var = s_cal_mxx - s_cal_mx * s_cal_mx;
+    if (s_cal_n >= SLOWCAL_APPLY_N && var > 0.04 * s_cal_mx * s_cal_mx) {
+        double slope = (s_cal_mxy - s_cal_mx * s_cal_my) / var;
+        double fixed = s_cal_my - slope * s_cal_mx;
+        if (fixed > 0 && fixed < 5000) {
+            s_cal_fixed = fixed;
+        }
+    }
+}
+
+/* for "csltime": timer clock in 0.1 Hz, fixed delay in us, samples taken */
+void ot_alarmSlowTimerCal(uint32_t* hz_x10, uint32_t* fixed_us, uint32_t* samples) {
+    *hz_x10 = (uint32_t)(1e7 / s_cal_slope + 0.5);
+    *fixed_us = (uint32_t)(s_cal_fixed + 0.5);
+    *samples = s_cal_n;
+}
+#endif
+
+/*
+ * Millisecond alarm of a sleeping device.
+ *
+ * OpenThread's millisecond alarm is a FreeRTOS timer, and ticks fall behind
+ * while the MCU sleeps (the sleep is timed by the RC clock taken as 32 kHz,
+ * and the wake-up is not counted), so a sleeping SED polled late. A long alarm
+ * is armed for fewer ticks:  real time = ticks * (1 + rate) + fixed.  Both
+ * are learnt: each alarm that was slept through is timed with the radio clock
+ * when it is handled, aiming MSCOMP_AIM_US late. An alarm that comes early is
+ * armed again by OpenThread.
+ */
+#ifndef OT_PORT_MS_ALARM_SLEEP_COMP
+#define OT_PORT_MS_ALARM_SLEEP_COMP 0
+#endif
+#if (OT_PORT_MS_ALARM_SLEEP_COMP == 1) && (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1) && \
+    defined(OT_PORT_CSL_CLOCK_TRACK) && (OT_PORT_CSL_CLOCK_TRACK == 1) && \
+    (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1)
+#define MSCOMP 1
+#define MSCOMP_MIN_MS      50U     /* shorter alarms are armed as before */
+#define MSCOMP_AIM_US      500     /* where the alarm should land, after its time */
+#define MSCOMP_FIXED_MAX   10000   /* us, limit of the learnt fixed part */
+#define MSCOMP_RATE_MIN    (-10000) /* ppm, limits of the learnt rate */
+#define MSCOMP_RATE_MAX    15000
+#define MSCOMP_OUTLIER_US  20000   /* an error further off than this and than 2 % */
+                                   /* of the wait is not a sample */
+#define MSCOMP_SLEPT_PCT   80U     /* share of the wait asleep for a sample */
+
+uint32_t otPortRtcSleepCount(void); /* below: sleeps so far */
+
+static int32_t  s_ms_fixed_us;     /* learnt: time the wake-up adds */
+static int32_t  s_ms_rate_ppm;     /* learnt: how much slower the ticks run asleep */
+static uint32_t s_ms_samples, s_ms_early;
+static int32_t  s_ms_last_err;
+static uint64_t s_ms_arm_us, s_ms_due_us;
+static uint32_t s_ms_arm_slept;
+static volatile uint32_t s_ms_arm_seq, s_ms_fired_seq;
+static uint32_t s_ms_arm_sleeps;
+static bool     s_ms_arm_valid;
+static bool     s_ms_on = true;    /* "msalarm on|off" */
+
+/* ticks to arm for an alarm due_us from now (us on the radio clock) */
+static uint32_t mscomp_ticks(uint32_t due_us) {
+    int64_t t = (int64_t)due_us - s_ms_fixed_us;
+    if (t < 1000) {
+        return 1;
+    }
+    /* ticks (ms) = t / (1 + rate) / 1000 */
+    uint32_t ticks = (uint32_t)(((uint64_t)t * 1000000ULL) / (uint64_t)(1000000L + s_ms_rate_ppm) /
+                                OT_US_PER_MS);
+    return ticks ? ticks : 1;
+}
+
+/* in the OT task, when the alarm's event is handled: how late was it */
+static void mscomp_sample(void) {
+    if (!s_ms_arm_valid || s_ms_fired_seq != s_ms_arm_seq) {
+        return;
+    }
+    s_ms_arm_valid = false;
+    uint64_t now = otPlatTimeGet();
+    int64_t  err = (int64_t)(now - s_ms_due_us);
+    uint32_t waited = (uint32_t)(now - s_ms_arm_us);
+    uint32_t slept = otPortRtcSleepUs() - s_ms_arm_slept;
+
+    if (err < 0) {
+        s_ms_early++;
+    }
+    /* a sample is a wait spent asleep, in however many sleeps */
+    int64_t limit = (int64_t)(waited / 50U);
+
+    if (limit < MSCOMP_OUTLIER_US) {
+        limit = MSCOMP_OUTLIER_US;
+    }
+    if (err > limit || err < -limit ||
+        otPortRtcSleepCount() == s_ms_arm_sleeps ||
+        (uint64_t)slept * 100U < (uint64_t)waited * MSCOMP_SLEPT_PCT) {
+        return; /* stayed awake for (part of) it, or something else held it up */
+    }
+    s_ms_last_err = (int32_t)err;
+
+    /* least-mean-squares step on (fixed, rate) with the wait in seconds as the
+     * rate's weight: of the error e, the fixed part takes e / (1 + T^2) and the
+     * rate e * T / (1 + T^2) ppm (us per second), times the gain */
+    int64_t e = err - MSCOMP_AIM_US;
+    int64_t x = waited / 1000U;                 /* wait, ms */
+    int64_t norm = 1000000LL + x * x;           /* (1 + T^2) * 1e6 */
+    int32_t gain = s_ms_samples < 8 ? 2 : 4;    /* 1/2 at first, then 1/4 */
+
+    s_ms_fixed_us += (int32_t)(e * 1000000LL / norm / gain);
+    s_ms_rate_ppm += (int32_t)(e * x * 1000LL / norm / gain);
+    if (s_ms_fixed_us < 0) {
+        s_ms_fixed_us = 0;
+    } else if (s_ms_fixed_us > MSCOMP_FIXED_MAX) {
+        s_ms_fixed_us = MSCOMP_FIXED_MAX;
+    }
+    if (s_ms_rate_ppm < MSCOMP_RATE_MIN) {
+        s_ms_rate_ppm = MSCOMP_RATE_MIN;
+    } else if (s_ms_rate_ppm > MSCOMP_RATE_MAX) {
+        s_ms_rate_ppm = MSCOMP_RATE_MAX;
+    }
+    s_ms_samples++;
+}
+#endif
+
 static void otPlatALarm_msTimerCallback(TimerHandle_t xTimer) {
+#ifdef MSCOMP
+    s_ms_fired_seq = s_ms_arm_seq;
+#endif
     OT_NOTIFY(OT_SYSTEM_EVENT_ALARM_MS_EXPIRED);
 }
 
+
 #if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
 static void otPlatALarm_usTimerCallback() {
+    ot_alarmStayAwake(false);
+#ifdef SLOWCAL
+    s_cal_fired = true;
+#endif
     OT_NOTIFY_ISR(OT_SYSTEM_EVENT_ALARM_US_EXPIRED);
 }
 #endif
@@ -73,12 +297,13 @@ void ot_alarmInit(void) {
     timern_t* TIMER = TIMER3;
     NVIC_DisableIRQ((IRQn_Type)(Timer3_IRQn));
     NVIC_SetPriority((IRQn_Type)(Timer3_IRQn), 2);
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
     slowtimern_t* TIMER = SLOWTIMER1;
     NVIC_DisableIRQ((IRQn_Type)(SlowTimer1_IRQn));
     NVIC_SetPriority((IRQn_Type)(SlowTimer1_IRQn), 2);
     enable_perclk(TIMER4_32K_CLK);
     #endif
+
 
     TIMER->load = 0;
     TIMER->clear = 1;
@@ -91,7 +316,7 @@ void ot_alarmInit(void) {
     #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
     timer_callback_register(3, otPlatALarm_usTimerCallback);
     NVIC_EnableIRQ((IRQn_Type)Timer3_IRQn);
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
     slowtimer_callback_register(1, otPlatALarm_usTimerCallback);
     NVIC_EnableIRQ((IRQn_Type)SlowTimer1_IRQn);
     #endif
@@ -103,10 +328,16 @@ void ot_alarmTask(ot_system_event_t sevent) {
         return;
     }
     if (OT_SYSTEM_EVENT_ALARM_MS_EXPIRED & sevent) {
+#ifdef MSCOMP
+        mscomp_sample();
+#endif
         otPlatAlarmMilliFired(otrGetInstance());
     }
 #if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
     if (OT_SYSTEM_EVENT_ALARM_US_EXPIRED & sevent) {
+#ifdef SLOWCAL
+        slowcal_sample();
+#endif
         otPlatAlarmMicroFired(otrGetInstance());
     }
 #endif
@@ -114,7 +345,11 @@ void ot_alarmTask(ot_system_event_t sevent) {
 
 uint16_t otPlatTimeGetXtalAccuracy(void)
 {
+#ifdef OT_PORT_CSL_ACCURACY
+    return OT_PORT_CSL_ACCURACY; /* the same clock as the CSL accuracy, ppm */
+#else
     return 200;
+#endif
 }
 
 void otPlatAlarmMilliStartAt(otInstance* aInstance, uint32_t aT0,
@@ -129,6 +364,27 @@ void otPlatAlarmMilliStartAt(otInstance* aInstance, uint32_t aT0,
     {
         uint32_t remaining = fireTime - now;  
         uint32_t ticks = pdMS_TO_TICKS(remaining);
+#ifdef MSCOMP
+        s_ms_arm_valid = false;
+        s_ms_arm_seq++;
+        if (s_ms_on && remaining >= MSCOMP_MIN_MS && remaining < 0x400000UL) {
+            /* due when the radio clock reaches fireTime, to the microsecond */
+            uint64_t now_us = otPlatTimeGet();
+            uint32_t now_ms = (uint32_t)(now_us / OT_US_PER_MS);
+            uint32_t left_ms = fireTime - now_ms;
+
+            if (left_ms >= MSCOMP_MIN_MS && left_ms <= remaining) {
+                uint32_t due_us = left_ms * OT_US_PER_MS - (uint32_t)(now_us % OT_US_PER_MS);
+
+                ticks = pdMS_TO_TICKS(mscomp_ticks(due_us));
+                s_ms_arm_us = now_us;
+                s_ms_due_us = now_us + due_us;
+                s_ms_arm_slept = otPortRtcSleepUs();
+                s_ms_arm_sleeps = otPortRtcSleepCount();
+                s_ms_arm_valid = true;
+            }
+        }
+#endif
         ret = xTimerChangePeriod(otAlarm_timerHandle, ticks, 0);  
         configASSERT(ret == pdPASS);
     }
@@ -139,6 +395,9 @@ void otPlatAlarmMilliStartAt(otInstance* aInstance, uint32_t aT0,
 }
 
 void otPlatAlarmMilliStop(otInstance* aInstance) {
+#ifdef MSCOMP
+    s_ms_arm_valid = false; /* cancelled: not a sample */
+#endif
     if (otAlarm_timerHandle && xTimerIsTimerActive(otAlarm_timerHandle) == pdTRUE) {
         xTimerStop(otAlarm_timerHandle, 0);
     }
@@ -152,11 +411,155 @@ uint32_t otPlatAlarmMilliGetNow(void) {
 #endif
 }
 
+/*
+ * Radio clock drift compensation.
+ *
+ * Every radio time that reaches OpenThread is corrected here, and every time
+ * given back to the radio is converted back:
+ *
+ *     corrected = anchor_cor + d - d * ppb / 1e9,  d = raw - anchor_raw
+ *
+ * ppb > 0: the radio clock is fast. 0 = off. The anchor follows "now" so d
+ * stays small and 32-bit wraps cancel.
+ */
+#ifndef OT_PORT_RTC_PPB
+#define OT_PORT_RTC_PPB 0
+#endif
+#define OT_PORT_RTC_REANCHOR_US 0x10000000UL /* ~4.5 min */
+
+static volatile int32_t  sRtcPpb = OT_PORT_RTC_PPB;
+static volatile uint32_t sRtcAnchorRaw;
+static volatile uint32_t sRtcAnchorCor;
+
+static inline int32_t otPortRtcScale(int32_t d, int32_t ppb) {
+    return (int32_t)(((int64_t)d * ppb) / 1000000000LL);
+}
+
+uint32_t otPortRtcRawToCor(uint32_t raw) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    int32_t  ppb = sRtcPpb;
+    int32_t  d   = (int32_t)(raw - sRtcAnchorRaw);
+    uint32_t cor = sRtcAnchorCor + (uint32_t)d;
+    __set_PRIMASK(primask);
+    return ppb ? cor - (uint32_t)otPortRtcScale(d, ppb) : cor;
+}
+
+uint32_t otPortRtcCorToRaw(uint32_t cor) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    int32_t  ppb = sRtcPpb;
+    int32_t  e   = (int32_t)(cor - sRtcAnchorCor);
+    uint32_t raw = sRtcAnchorRaw + (uint32_t)e;
+    __set_PRIMASK(primask);
+    return ppb ? raw + (uint32_t)otPortRtcScale(e, ppb) : raw;
+}
+
+/* The radio clock now, raw (for times handed back to the radio) */
+uint32_t otPortRtcRawNow(void) {
+    uint32_t raw;
+    lmac15p4_rtc_time_read(&raw);
+    return raw;
+}
+
+int32_t otPortRtcPpbGet(void) {
+    return sRtcPpb;
+}
+
+/* Time asleep has its own rate. After every sleep the anchor is moved by what
+ * the sleep rate differs from sRtcPpb over the time asleep:
+ *
+ *     corrected -= asleep * (sleep ppb - ppb) / 1e9
+ *
+ * Called with interrupts off right after the wake-up, before any time is read,
+ * so corrected time never steps back. */
+static volatile int32_t  sRtcSleepPpb;
+static volatile uint32_t sRtcSleepUs;
+static volatile uint32_t sRtcSleepN; /* sleeps noted so far */
+
+uint32_t otPortRtcSleepCount(void) {
+    return sRtcSleepN;
+}
+
+int32_t otPortRtcSleepPpbGet(void) {
+    return sRtcSleepPpb;
+}
+
+void otPortRtcSleepPpbSet(int32_t ppb) {
+    sRtcSleepPpb = ppb;
+}
+
+uint32_t otPortRtcSleepUs(void) {
+    return sRtcSleepUs;
+}
+
+void otPortRtcSleepNote(uint32_t us) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    int32_t diff = sRtcSleepPpb - sRtcPpb;
+
+    sRtcSleepUs += us;
+    sRtcSleepN++;
+    if (diff != 0 && us < 0x7FFFFFFFUL) {
+        sRtcAnchorCor -= (uint32_t)otPortRtcScale((int32_t)us, diff);
+    }
+    __set_PRIMASK(primask);
+}
+
+/* only with idle sleep: FreeRTOS has no vTaskStepTick otherwise */
+#if defined(OT_PORT_CSL_CLOCK_TRACK) && (OT_PORT_CSL_CLOCK_TRACK == 1) && \
+    (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1)
+/* The tickless idle steps the tick count by the time it slept: the one place
+ * that knows the sleep's length. Hooked with --wrap (CMakeLists.txt). */
+void __real_vTaskStepTick(TickType_t xTicksToJump);
+
+void __wrap_vTaskStepTick(TickType_t xTicksToJump) {
+    otPortRtcSleepNote((uint32_t)xTicksToJump * portTICK_PERIOD_MS * 1000UL);
+    __real_vTaskStepTick(xTicksToJump);
+}
+#endif
+
+/* Change the correction without a jump: re-anchor at "now" first. */
+void otPortRtcPpbSet(int32_t ppb) {
+    uint32_t raw = otPortRtcRawNow();
+    uint32_t cor = otPortRtcRawToCor(raw);
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    sRtcAnchorRaw = raw;
+    sRtcAnchorCor = cor;
+    sRtcPpb = ppb;
+    __set_PRIMASK(primask);
+}
+
 #if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
 inline uint32_t otPlatAlarmMicroGetNow(void) {
-    uint32_t rtc_curr_time;
-    lmac15p4_rtc_time_read((uint32_t*)&rtc_curr_time);
-    return rtc_curr_time;
+    uint32_t raw = otPortRtcRawNow();
+    uint32_t cor = otPortRtcRawToCor(raw);
+
+    if (sRtcPpb != 0) {
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        int32_t d = (int32_t)(raw - sRtcAnchorRaw);
+        /* also when d is negative: the first anchor is (0, 0) and the radio
+         * clock may already be past 2^31 at boot */
+        if (d > (int32_t)OT_PORT_RTC_REANCHOR_US || d < -(int32_t)OT_PORT_RTC_REANCHOR_US) {
+            sRtcAnchorRaw = raw; /* keep d far from the 32-bit wrap */
+            sRtcAnchorCor = cor;
+        }
+        __set_PRIMASK(primask);
+    }
+    return cor;
+}
+
+/* debug record of the current microsecond alarm, see ot_alarmMicroDebug() */
+static uint32_t s_dbg_target;
+static uint8_t  s_dbg_arms;
+static bool     s_dbg_awake;
+
+void ot_alarmMicroDebug(uint32_t* target, uint8_t* arms, bool* last_awake) {
+    *target = s_dbg_target;
+    *arms = s_dbg_arms;
+    *last_awake = s_dbg_awake;
 }
 
 void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0,
@@ -164,7 +567,7 @@ void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0,
     OT_UNUSED_VARIABLE(aInstance);
     #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
     timern_t* TIMER = TIMER3;
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
     slowtimern_t* TIMER = SLOWTIMER1;
     #endif
     uint32_t Curr_us = otPlatTimeGet();
@@ -172,15 +575,55 @@ void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0,
     uint32_t diff = Curr_us - fireTime;  
     bool isExpired = (diff & (1U << 31)) == 0;
 
+    if (fireTime != s_dbg_target) { /* a new alarm, not a re-arm of the same */
+        s_dbg_target = fireTime;
+        s_dbg_arms = 0;
+        s_dbg_awake = false;
+    }
     if (!isExpired) {
         uint32_t remaining = fireTime - Curr_us;
+        bool stayAwake = (OT_PORT_US_ALARM_STAY_AWAKE_US > 0) &&
+                         (remaining <= OT_PORT_US_ALARM_STAY_AWAKE_US);
+        if (s_dbg_arms < 255) {
+            s_dbg_arms++;
+        }
+        s_dbg_awake = stayAwake;
+#if (OT_PORT_US_ALARM_AWAKE_LATE_US > 0)
+        if (stayAwake) {
+            if (remaining <= OT_PORT_US_ALARM_AWAKE_LATE_US) {
+                /* closer than the handling delay: hand it to the OT task now;
+                 * OpenThread re-arms it until the time has come (a short spin) */
+                ot_alarmStayAwake(true);
+                OT_NOTIFY(OT_SYSTEM_EVENT_ALARM_US_EXPIRED);
+                return;
+            }
+            remaining -= OT_PORT_US_ALARM_AWAKE_LATE_US;
+        }
+#endif
+#if (OT_PORT_US_ALARM_EARLY_PERMILLE > 0)
+        if (remaining > OT_PORT_US_ALARM_EARLY_MIN_US) {
+            remaining -= remaining / 1000 * OT_PORT_US_ALARM_EARLY_PERMILLE +
+                         OT_PORT_US_ALARM_EARLY_FIXED_US;
+        }
+#endif
 #if (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1)
-        if (remaining > (ALRAM_SLEEP_WAKE_UP_COST_MS * OT_US_PER_MS)) {
+        /* staying awake: no wake-up time to allow for */
+        if (!stayAwake &&
+            remaining > (ALRAM_SLEEP_WAKE_UP_COST_MS * OT_US_PER_MS)) {
             remaining -= (ALRAM_SLEEP_WAKE_UP_COST_MS * OT_US_PER_MS);
         }
 #endif
+        ot_alarmStayAwake(stayAwake);
         {
+#ifdef SLOWCAL
+            s_arm_ticks = slowcal_ticks(remaining, !stayAwake);
+            s_arm_rtc = Curr_us;
+            s_arm_valid = true;
+            s_cal_fired = false;
+            TIMER->load = s_arm_ticks;
+#else
             TIMER->load = ALARM_MICRO_SEC_TO_TIMER_TICK(remaining);
+#endif
 
             TIMER->clear = 1;
             TIMER->control.bit.int_enable = 1;
@@ -195,12 +638,16 @@ void otPlatAlarmMicroStop(otInstance* aInstance) {
     OT_UNUSED_VARIABLE(aInstance);
     #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
     timern_t* TIMER = TIMER3;
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301) 
+    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301) 
     slowtimern_t* TIMER = SLOWTIMER1;
     #endif
     TIMER->control.bit.en = 0;
     TIMER->control.bit.int_enable = 0;
     TIMER->clear = 1; /*clear interrupt*/
+    ot_alarmStayAwake(false);
+#ifdef SLOWCAL
+    s_arm_valid = false; /* cancelled: not a sample */
+#endif
 }
 #endif
 
@@ -226,3 +673,34 @@ uint64_t otPlatTimeGet(void) {
 
     return now64Time;
 }
+
+#if defined(MSCOMP) && defined(CONFIG_BUILD_COMPONENT_CLI)
+#include <string.h>
+#include "cli.h"
+
+/* "msalarm": rate and fixed are the learnt correction, last is how late the
+ * last sampled alarm was handled, early counts alarms armed again. */
+static int cli_cmd_msalarm(int argc, char** argv, cb_shell_out_t log_out, void* pExtra) {
+    (void)pExtra;
+    if (argc > 1 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        s_ms_on = strcmp(argv[1], "on") == 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "clear") == 0) {
+        s_ms_fixed_us = s_ms_rate_ppm = 0;
+        s_ms_samples = s_ms_early = 0;
+        s_ms_last_err = 0;
+    }
+    /* the shell passes at most 3 arguments through */
+    log_out("ms alarm: %s, rate %ld ppm, fixed %ld us", s_ms_on ? "on" : "off",
+            (long)s_ms_rate_ppm, (long)s_ms_fixed_us);
+    log_out(", samples %lu, last %ld us, early %lu\r\n", (unsigned long)s_ms_samples,
+            (long)s_ms_last_err, (unsigned long)s_ms_early);
+    return 0;
+}
+
+const sh_cmd_t g_cli_cmd_msalarm STATIC_CLI_CMD_ATTRIBUTE = {
+    .pCmd_name    = "msalarm",
+    .pDescription = "millisecond alarm sleep correction (msalarm [on|off|clear])",
+    .cmd_exec     = cli_cmd_msalarm,
+};
+#endif

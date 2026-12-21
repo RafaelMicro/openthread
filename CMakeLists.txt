@@ -205,14 +205,106 @@ add_compile_options(
     #-DOPENTHREAD_CONFIG_COPROCESSOR_RPC_ENABLE=0
 )
 
+# RT584H / RT584HA4 / RT584L / RT584LC4 on 2.4 GHz share the CSL and sleep settings below
+# (measured on RT584L).
+set(OT_PORT_RT584_24G FALSE)
+if(((${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584HA4") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584LC4"))
+   AND NOT CONFIG_OT_BAND_SUBG_915)
+    set(OT_PORT_RT584_24G TRUE)
+endif()
+
 if((${CONFIG_CHIP} STREQUAL "RT581") OR (${CONFIG_CHIP} STREQUAL "RT582") OR (${CONFIG_CHIP} STREQUAL "RT583"))
     add_compile_options(
         -DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=320
     )
-elseif((${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584HA4") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RF1301"))
+elseif((${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584HA4") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584LC4") OR (${CONFIG_CHIP} STREQUAL "RF1301"))
+    # the first wake-up needs more than 1.2 ms to arm the window timer
+    if(OT_PORT_RT584_24G)
+        add_compile_options(-DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=3000)
+    else()
+        add_compile_options(-DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=1200)
+    endif()
+endif()
+
+# CSL timing (us), all builds
+if(OT_PORT_RT584_24G)
     add_compile_options(
-        -DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=1200
+        # child: CSL phase to on air, plus a part per byte
+        -DOT_PORT_CSL_PHASE_LATENCY_US=1750
+        -DOT_PORT_CSL_PHASE_PER_BYTE_US=7
+        -DOT_PORT_CSL_MAX_FRAME_RETRIES=3
+        # parent: transmit call to on air, plus a part per byte
+        -DOPENTHREAD_CONFIG_CSL_TRANSMIT_TIME_AHEAD=4000
+        -DOPENTHREAD_CONFIG_MAC_CSL_REQUEST_AHEAD_US=7000
+        -DOT_PORT_CSL_TX_LEAD_BASE_US=2210
+        -DOT_PORT_CSL_TX_LEAD_PER_BYTE_US=6
+        -DOT_PORT_CSL_TX_MAX_CSMA_BACKOFFS=1
+        -DOT_PORT_US_ALARM_EARLY_FIXED_US=1000
+        -DOT_PORT_CSL_UNCERTAINTY=100
     )
+    if(CONFIG_BUILD_PROJECT STREQUAL "ot-cli-mtd-sleep")
+        # sleeping child
+        add_compile_options(
+            # the MCU opens the CSL window (not the radio's own receive-at)
+            -DOT_PORT_RECEIVE_TIMING=0
+            # window: opens this long before the sample time, closes at it
+            -DOPENTHREAD_CONFIG_MIN_RECEIVE_ON_AHEAD=3200
+            -DOPENTHREAD_CONFIG_MIN_RECEIVE_ON_AFTER=0
+            # ppm, covers the drift of the sleep clock
+            -DOT_PORT_CSL_ACCURACY=250
+            # retry in software, so each retry carries a fresh CSL phase
+            -DOT_PORT_CSL_SW_RETX=1
+            # send the frames with a CSL IE at a chosen time: lead = send to
+            # on air, margin = room for the work before it
+            -DOT_PORT_CSL_IE_TIMED_TX=1
+            -DOT_PORT_CSL_IE_TX_OFFSET_US=0
+            -DOT_PORT_CSL_IE_TX_LEAD_US=520
+            -DOT_PORT_CSL_IE_TX_MARGIN_US=3000
+            # microsecond alarm: stay awake when due soon, wake early for the
+            # slow RC timer, and measure that timer's real rate
+            -DOT_PORT_US_ALARM_STAY_AWAKE_US=8000
+            -DOT_PORT_US_ALARM_AWAKE_LATE_US=350
+            -DOT_PORT_US_ALARM_EARLY_PERMILLE=5
+            -DOT_PORT_SLOWTIMER_SELF_CAL=1
+            # radio clock: fixed correction (ppb), and one learnt from the
+            # frames received in CSL windows ("csltrack")
+            -DOT_PORT_RTC_PPB=0
+            -DOT_PORT_CSL_CLOCK_TRACK=1
+            # millisecond alarm: make up for the ticks lost asleep ("msalarm")
+            -DOT_PORT_MS_ALARM_SLEEP_COMP=1
+        )
+        # the two corrections above need the length of every sleep
+        if(CONFIG_HOSAL_SOC_IDLE_SLEEP)
+            sdk_add_link_options(-Wl,--wrap=vTaskStepTick)
+        endif()
+        # "csltime" diagnostics, on here; cmake OT_PORT_CSL_DIAG=0 leaves them out
+        if(NOT DEFINED OT_PORT_CSL_DIAG)
+            set(OT_PORT_CSL_DIAG 1)
+        endif()
+    else()
+        add_compile_options(-DOPENTHREAD_CONFIG_MIN_RECEIVE_ON_AHEAD=2600
+                            -DOPENTHREAD_CONFIG_MIN_RECEIVE_ON_AFTER=0
+                            -DOT_PORT_CSL_ACCURACY=50
+                            -DOT_PORT_US_ALARM_EARLY_PERMILLE=5)
+    endif()
+endif()
+
+# "csltime" diagnostics (ot_csl_diag.c). Not for a product: it watches these
+# calls through --wrap, SDK functions outside this port included.
+if(OT_PORT_CSL_DIAG)
+    add_compile_options(-DOT_PORT_CSL_DIAG=1)
+    foreach(fn Receive ReceiveAt Sleep Transmit TxDone ReceiveDone UpdateCslSampleTime)
+        sdk_add_link_options(-Wl,--wrap=otPlatRadio${fn})
+    endforeach()
+    sdk_add_link_options(-Wl,--wrap=otPlatAlarmMicroFired
+                         -Wl,--wrap=hosal_rf_ioctl -Wl,--wrap=lmac15p4_cb_set
+                         -Wl,--wrap=vTaskSwitchContext
+                         -Wl,--wrap=hosal_crypto_aes_init
+                         -Wl,--wrap=hosal_crypto_aes_operation)
+    if(CONFIG_HOSAL_SOC_IDLE_SLEEP)
+        sdk_add_link_options(-Wl,--wrap=vPortSuppressTicksAndSleep
+                             -Wl,--wrap=lpm_enter_low_power_mode)
+    endif()
 endif()
 
 # Radio band (Kconfig OT_RADIO_BAND). 2.4 GHz is the OpenThread default and needs

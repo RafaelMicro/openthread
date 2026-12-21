@@ -16,7 +16,7 @@
 #include "stdio.h"
 #include "wdt.h"
 
-#if defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+#if defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
 #include "dpd.h"
 #endif
 
@@ -30,14 +30,16 @@ void otPlatReset(otInstance* aInstance) {
     wdt_config_tick_t wdt_cfg_ticks;
 
     wdt_mode.int_enable = 0;
-    wdt_mode.reset_enable = 1;
+#if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
+    wdt_mode.reset_enable = 1; /* RT584 series: a WDT timeout always resets, no such field */
+#endif
     wdt_mode.lock_enable = 1;
     wdt_mode.prescale = WDT_PRESCALE_32;
 
     #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
     sys_set_retention_reg(6, 7);
     sys_set_retention_reg(7, 0);
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
     set_retention_reg0(7);
     set_retention_reg1(0);
     #endif
