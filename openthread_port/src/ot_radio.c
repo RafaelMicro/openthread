@@ -71,6 +71,7 @@
 #define PHY_PIB_CCA_THRESHOLD       CCA_THRESHOLD_DEFAULT
 #define MAC_PIB_UNIT_BACKOFF_PERIOD OT_BAND_MAC_UNIT_BACKOFF_PERIOD
 #define MAC_PIB_MAC_ACK_WAIT_DURATION OT_BAND_MAC_ACK_WAIT_DURATION
+#define MAC_PIB_MAC_MAX_FRAME_TOTAL_WAIT_TIME OT_BAND_MAC_FRAME_TOTAL_WAIT_TIME
 #elif defined(CONFIG_OT_BAND_2P4G)
 #define PHY_PIB_TURNAROUND_TIMER    192
 #define PHY_PIB_CCA_DETECTED_TIME   128 // 8 symbols
@@ -79,10 +80,22 @@
 #define MAC_PIB_UNIT_BACKOFF_PERIOD 320
 #define MAC_PIB_MAC_ACK_WAIT_DURATION                                          \
     544 // non-beacon mode; 864 for beacon mode
+#define MAC_PIB_MAC_MAX_FRAME_TOTAL_WAIT_TIME 16416
 #endif
 #define MAC_PIB_MAC_MAX_BE                    8
-#define MAC_PIB_MAC_MAX_FRAME_TOTAL_WAIT_TIME 16416
 #define MAC_PIB_MAC_MAX_FRAME_RETRIES         4
+
+/* CSL receiver (child): retry in software instead of in the RF. An RF retry
+ * resends the same bytes with the old CSL phase; a software retry gets a
+ * fresh one. */
+#ifndef OT_PORT_CSL_SW_RETX
+#define OT_PORT_CSL_SW_RETX 0
+#endif
+#if OT_PORT_CSL_SW_RETX
+#define OT_PORT_RF_FRAME_RETRIES 0
+#else
+#define OT_PORT_RF_FRAME_RETRIES MAC_PIB_MAC_MAX_FRAME_RETRIES
+#endif
 #define MAC_PIB_MAC_MAX_CSMACA_BACKOFFS       10
 #define MAC_PIB_MAC_MIN_BE                    0
 
@@ -199,6 +212,10 @@ static otRadioState sState = OT_RADIO_STATE_DISABLED;
 // static queue_t rf_rx_queue;
 
 static uint32_t sMacFrameCounter;
+/* The RF counter reads back arbitrary values before we have loaded it, and was
+ * seen to jump far away afterwards: only follow it when it is slightly ahead. */
+#define RF_FRAME_COUNTER_MAX_AHEAD 1024
+static bool sRfFrameCounterLoaded;
 #if OPENTHREAD_CONFIG_THREAD_VERSION >= OT_THREAD_VERSION_1_2
 
 static uint8_t sKeyId;
@@ -265,7 +282,9 @@ otRadioCaps otPlatRadioGetCaps(otInstance* aInstance) {
 
     /* clang-format off */
     otRadioCaps capabilities = (OT_RADIO_CAPS_ACK_TIMEOUT |
+#if !OT_PORT_CSL_SW_RETX
                                 OT_RADIO_CAPS_TRANSMIT_RETRIES |
+#endif
                                 OT_RADIO_CAPS_SLEEP_TO_TX |
 #if OPENTHREAD_CONFIG_THREAD_VERSION >= OT_THREAD_VERSION_1_2
                                 OT_RADIO_CAPS_TRANSMIT_SEC      |
@@ -273,7 +292,13 @@ otRadioCaps otPlatRadioGetCaps(otInstance* aInstance) {
                                 OT_RADIO_CAPS_TRANSMIT_TIMING   |
 #endif
 #endif
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
+                                /* test: the radio opens the CSL window by itself
+                                 * (otPlatRadioReceiveAt / RUCI RX reserve) */
+                                OT_RADIO_CAPS_RECEIVE_TIMING   |
+#else
                                 // OT_RADIO_CAPS_RECEIVE_TIMING   |
+#endif
                                 OT_RADIO_CAPS_CSMA_BACKOFF
                                );
     return capabilities;
@@ -449,18 +474,15 @@ otError otPlatRadioSetCcaEnergyDetectThreshold(otInstance *aInstance, int8_t aTh
     // log_info("%s", __func__);
     OT_UNUSED_VARIABLE(aInstance);
 
-#if defined(CONFIG_OT_BAND_SUBG_915)
     /* The host passes dBm (negative, e.g. -55); the PIB takes the magnitude
-     * (55 = -55 dBm), like CCA_THRESHOLD_DEFAULT and the Get above. */
+     * (55 = -55 dBm), like CCA_THRESHOLD_DEFAULT and the Get above. Both
+     * bands: 2.4 GHz used to store -75 as 181. */
     if (aThreshold >= 0)
     {
         return OT_ERROR_INVALID_ARGS;
     }
     sCCAThreshold = (uint8_t)(-aThreshold);
     sCcaThresholdDbm = (int8_t)(-aThreshold);
-#elif defined(CONFIG_OT_BAND_2P4G)
-    sCCAThreshold = aThreshold;
-#endif
 
     lmac15p4_phy_pib_set(sTurnaroundTime, sCCAMode, sCCAThreshold, sCCADuration);
 
@@ -817,11 +839,75 @@ otError otPlatRadioSleep(otInstance *aInstance)
 #if 1
 
 #if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
-static uint16_t getCslPhase(void)
+/* Time from computing the phase to the frame being on air. Set per chip/band
+ * in the CMakeLists.txt; 0 = not measured. */
+#ifndef OT_PORT_CSL_PHASE_LATENCY_US
+#define OT_PORT_CSL_PHASE_LATENCY_US 0
+#endif
+/* Extra time per PSDU byte above the reference length (with FCS). */
+#ifndef OT_PORT_CSL_PHASE_PER_BYTE_US
+#define OT_PORT_CSL_PHASE_PER_BYTE_US 0
+#endif
+#define OT_PORT_CSL_PHASE_REF_LEN 64
+
+/* 1 = send a frame carrying our CSL IE at a chosen time and put that time's
+ * phase in the IE (needs OT_PORT_CSL_TX_LEAD_BASE_US); 0 = estimate the time to
+ * air (OT_PORT_CSL_PHASE_LATENCY_US). */
+#ifndef OT_PORT_CSL_IE_TIMED_TX
+#define OT_PORT_CSL_IE_TIMED_TX 0
+#endif
+/* Wait from picking the on-air time to sending: covers the RF processor's
+ * wake-up (woken just before), so it is awake when the frame is handed over. */
+#ifndef OT_PORT_CSL_IE_TX_MARGIN_US
+#define OT_PORT_CSL_IE_TX_MARGIN_US 2500
+#endif
+/* Correction to the announced time if the parent's frames land off centre. */
+#ifndef OT_PORT_CSL_IE_TX_OFFSET_US
+#define OT_PORT_CSL_IE_TX_OFFSET_US 0
+#endif
+
+/* The latency above is mostly CPU time and was measured at 64 MHz; at 32 MHz
+ * (the SDK default when SET_SYS_CLK is not set) it takes twice as long. */
+extern uint32_t set_sys_clk_value;
+#define OT_PORT_SYS_CLK_32MHZ 0
+
+static uint16_t cslPhaseAt(uint32_t aAirTime);
+
+static uint16_t getCslPhase(uint16_t aFrameLength)
 {
-    uint32_t curTime       = otPlatAlarmMicroGetNow();//rfb_port_rtc_time_read();
+    uint32_t latency = OT_PORT_CSL_PHASE_LATENCY_US;
+
+    if (set_sys_clk_value == OT_PORT_SYS_CLK_32MHZ)
+    {
+        latency *= 2;
+    }
+
+#if (OT_PORT_CSL_PHASE_PER_BYTE_US > 0)
+    if (aFrameLength > OT_PORT_CSL_PHASE_REF_LEN)
+    {
+        latency += OT_PORT_CSL_PHASE_PER_BYTE_US *
+                   (uint32_t)(aFrameLength - OT_PORT_CSL_PHASE_REF_LEN);
+    }
+#else
+    OT_UNUSED_VARIABLE(aFrameLength);
+#endif
+
+    return cslPhaseAt(otPlatAlarmMicroGetNow() + latency);
+}
+
+/* CSL phase of a frame that is on air at aAirTime (radio time, us). */
+static uint16_t cslPhaseAt(uint32_t aAirTime)
+{
+    uint32_t curTime       = aAirTime;
     uint32_t cslPeriodInUs = sCslPeriod * OT_US_PER_TEN_SYMBOLS;
-    uint32_t diff = ((sCslSampleTime % cslPeriodInUs) - (curTime % cslPeriodInUs) + cslPeriodInUs) % cslPeriodInUs;
+    /* Subtract before the modulo: the signed difference stays correct when only
+     * one of the two times has wrapped at 2^32 us (every 71.6 min). */
+    int32_t diff = (int32_t)(sCslSampleTime - curTime) % (int32_t)cslPeriodInUs;
+
+    if (diff < 0)
+    {
+        diff += (int32_t)cslPeriodInUs;
+    }
 
     return (uint16_t)(diff / OT_US_PER_TEN_SYMBOLS);
 }
@@ -872,7 +958,13 @@ static otError radioProcessTransmitSecurity(otRadioFrame *aFrame)
     if (!aFrame->mInfo.mTxInfo.mIsHeaderUpdated)
     {
         otMacFrameSetKeyId(aFrame, keyId);
-        otMacFrameSetFrameCounter(aFrame, sMacFrameCounter++);
+        uint32_t frame_counter;
+
+        /* The RX callback runs in a higher priority task and also increments. */
+        OT_ENTER_CRITICAL();
+        frame_counter = sMacFrameCounter++;
+        OT_EXIT_CRITICAL();
+        otMacFrameSetFrameCounter(aFrame, frame_counter);
     }
 #else
     otEXPECT(!aFrame->mInfo.mTxInfo.mIsSecurityProcessed);
@@ -883,6 +975,564 @@ static otError radioProcessTransmitSecurity(otRadioFrame *aFrame)
 exit:
     return error;
 }
+#endif
+
+/* CSL parent: the time from the transmit call to air grows with the frame
+ * length. Wait here until "target - lead(length)". 0 = off. */
+#ifndef OT_PORT_CSL_TX_LEAD_BASE_US
+#define OT_PORT_CSL_TX_LEAD_BASE_US 0
+#endif
+#ifndef OT_PORT_CSL_TX_LEAD_PER_BYTE_US
+#define OT_PORT_CSL_TX_LEAD_PER_BYTE_US 0
+#endif
+#define OT_PORT_CSL_TX_LEAD_REF_LEN 57 /* PSDU length the base was measured at */
+#define OT_PORT_CSL_TX_MAX_WAIT_US  3000
+
+#ifdef OT_PORT_CSL_TX_MAX_CSMA_BACKOFFS
+static uint8_t sMaxCsmaBackoffs = MAC_PIB_MAC_MAX_CSMACA_BACKOFFS;
+static uint8_t sTxFrameRetries  = OT_PORT_RF_FRAME_RETRIES;
+
+/* A timed (CSL) frame must leave on time or not at all, so it gets fewer RF
+ * backoffs and retries; OpenThread retries it in the next slot. The PIB is
+ * shared by every transmit, so the normal values are put back for the others. */
+static void setTxCsmaBackoffs(const otRadioFrame *aFrame)
+{
+    bool    timed    = (aFrame->mInfo.mTxInfo.mTxDelayBaseTime != 0 ||
+                  aFrame->mInfo.mTxInfo.mTxDelay != 0);
+    uint8_t backoffs = timed ? OT_PORT_CSL_TX_MAX_CSMA_BACKOFFS
+                             : MAC_PIB_MAC_MAX_CSMACA_BACKOFFS;
+    uint8_t retries  = timed ? 0 : OT_PORT_RF_FRAME_RETRIES;
+
+    if (backoffs == sMaxCsmaBackoffs && retries == sTxFrameRetries)
+    {
+        return;
+    }
+    sMaxCsmaBackoffs = backoffs;
+    sTxFrameRetries  = retries;
+    RfMcu_HostCtrlAhb(COMM_SUBSYSTEM_HOST_CTRL_WAKE_UP);
+    lmac15p4_mac_pib_set(MAC_PIB_UNIT_BACKOFF_PERIOD,
+                         MAC_PIB_MAC_ACK_WAIT_DURATION, MAC_PIB_MAC_MAX_BE,
+                         backoffs, MAC_PIB_MAC_MAX_FRAME_TOTAL_WAIT_TIME,
+                         retries, MAC_PIB_MAC_MIN_BE);
+}
+#endif
+
+#if (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+
+/* Time from the end of the wait below to the frame being on air. */
+static int32_t cslTxLead(uint16_t aLength)
+{
+    return OT_PORT_CSL_TX_LEAD_BASE_US +
+           OT_PORT_CSL_TX_LEAD_PER_BYTE_US * ((int32_t)aLength - OT_PORT_CSL_TX_LEAD_REF_LEN);
+}
+
+/* A CSL frame whose transmit call comes in later than this after its send
+ * time is not sent; OpenThread sends it again in the next slot. */
+#ifndef OT_PORT_CSL_TX_LATE_MAX_US
+#define OT_PORT_CSL_TX_LATE_MAX_US 300
+#endif
+
+/* CSL transmit timing, shown by the CLI command "csltx" */
+static uint32_t sCslTxTimed;   /* timed frames */
+static uint32_t sCslTxLate;    /* sent late, within OT_PORT_CSL_TX_LATE_MAX_US */
+static uint32_t sCslTxSkipped; /* not sent: later than that */
+static uint32_t sCslTxFar;     /* send time implausibly far away: sent at once */
+static uint32_t sCslTxLateMax; /* the latest call seen, us */
+
+/* Late / skipped CSL transmissions, kept for "csltx log": what the MCU and the
+ * radio were doing when the call came late. Every timed frame also feeds the
+ * "normal" figures, to compare against. Radio-clock times (us, corrected). */
+#define CSL_TX_LOG_N 16
+typedef struct {
+    uint32_t target;    /* when the frame has to be on air */
+    uint32_t call;      /* otPlatRadioTransmit entered */
+    uint32_t late;      /* call after the send time (target - lead), us */
+    uint32_t alarm_lag; /* call minus OpenThread's microsecond alarm time */
+    uint32_t since_rx;  /* call minus the last frame received */
+    uint32_t since_txd; /* call minus the last transmit handed to the radio */
+    uint32_t to_ack;    /* send command to the ACK (radio stamp), 0 = none */
+    uint8_t  len;
+    uint8_t  seq;
+    uint8_t  pwr;       /* RF subsystem power state at the call */
+    uint8_t  skipped;
+} csl_tx_rec_t;
+static csl_tx_rec_t sCslTxLog[CSL_TX_LOG_N];
+static uint32_t     sCslTxLogN;
+static volatile int32_t sCslTxLogOpen = -1; /* entry waiting for its ACK time */
+static uint32_t sCslTxSend;      /* the last timed frame's send command */
+static volatile bool sCslTxTimedOut; /* that frame is a timed CSL frame */
+static uint32_t sLastRxCor, sLastTxCall;
+/* the normal figures, over every timed frame */
+static uint32_t sCslLagMax, sCslLagSum, sCslAckMin = UINT32_MAX, sCslAckMax, sCslAckSum, sCslAckN;
+
+static uint8_t rfPowerState(void)
+{
+#ifdef COMM_SUBSYSTEM_AHB
+    return (uint8_t)((COMM_SUBSYSTEM_AHB->COMM_SUBSYSTEM_INFO & 0x6) >> 1);
+#else
+    return 0xFF;
+#endif
+}
+
+/* Wait for the send time of a timed frame. Returns how late the call came
+ * (us, 0 = on time or not a timed frame). */
+static uint32_t waitForCslTxTime(otInstance *aInstance, const otRadioFrame *aFrame)
+{
+    uint32_t base  = aFrame->mInfo.mTxInfo.mTxDelayBaseTime;
+    uint32_t delay = aFrame->mInfo.mTxInfo.mTxDelay;
+
+    if (base == 0 && delay == 0)
+    {
+        return 0; /* no target time */
+    }
+
+    int32_t lead = cslTxLead(aFrame->mLength);
+    uint32_t fire = base + delay - (uint32_t)lead;
+    int32_t  wait = (int32_t)(fire - (uint32_t)otPlatRadioGetNow(aInstance));
+
+    sCslTxTimed++;
+    if (wait > 0 && wait < OT_PORT_CSL_TX_MAX_WAIT_US)
+    {
+        while ((int32_t)(fire - (uint32_t)otPlatRadioGetNow(aInstance)) > 0)
+        {
+        }
+        return 0;
+    }
+    if (wait > 0)
+    {
+        sCslTxFar++; /* implausibly far away: send at once, as before */
+        return 0;
+    }
+    if ((uint32_t)-wait > sCslTxLateMax)
+    {
+        sCslTxLateMax = (uint32_t)-wait;
+    }
+    return (uint32_t)-wait;
+}
+
+#if defined(CONFIG_BUILD_COMPONENT_CLI)
+static int cli_cmd_csltx(int argc, char **argv, cb_shell_out_t log_out, void *pExtra)
+{
+    OT_UNUSED_VARIABLE(pExtra);
+    if (argc > 1 && strcmp(argv[1], "clear") == 0)
+    {
+        sCslTxTimed = sCslTxLate = sCslTxSkipped = sCslTxFar = sCslTxLateMax = 0;
+        sCslTxLogN = 0;
+        sCslLagMax = sCslLagSum = sCslAckMax = sCslAckSum = sCslAckN = 0;
+        sCslAckMin = UINT32_MAX;
+        log_out("csltx cleared\r\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "log") == 0)
+    {
+        static const char pwr_ch[4] = {'t', 'D', 'S', 'N'};
+        uint32_t n = sCslTxLogN < CSL_TX_LOG_N ? sCslTxLogN : CSL_TX_LOG_N;
+
+        log_out("late/skipped CSL transmissions (us). late: call after the send time.\r\n"
+                "lag: call after OpenThread's alarm. rx/txd: since the last frame\r\n"
+                "received / last transmit. ack: send command to ACK. pwr: RF power\r\n"
+                "state at the call (N normal, S sleep, D deep sleep, t moving)\r\n");
+        log_out("      target   late    lag      rx     txd    ack len seq pwr\r\n");
+        for (uint32_t i = 0; i < n; i++)
+        {
+            const csl_tx_rec_t *r = &sCslTxLog[(sCslTxLogN - n + i) % CSL_TX_LOG_N];
+
+            log_out("%12lu %6lu %6lu", (unsigned long)r->target, (unsigned long)r->late,
+                    (unsigned long)r->alarm_lag);
+            log_out(" %7lu %7lu", (unsigned long)r->since_rx, (unsigned long)r->since_txd);
+            log_out(" %6lu %3u %3u", (unsigned long)r->to_ack, (unsigned)r->len, (unsigned)r->seq);
+            log_out("   %c%s\r\n", r->pwr < 4 ? pwr_ch[r->pwr] : '?', r->skipped ? "  skipped" : "");
+        }
+        log_out("events %lu", (unsigned long)sCslTxLogN);
+        log_out(", every timed frame: lag avg %lu max %lu", sCslTxTimed ? (unsigned long)(sCslLagSum / sCslTxTimed) : 0UL,
+                (unsigned long)sCslLagMax);
+        log_out(", ack min %lu avg %lu", sCslAckN ? (unsigned long)sCslAckMin : 0UL,
+                sCslAckN ? (unsigned long)(sCslAckSum / sCslAckN) : 0UL);
+        log_out(" max %lu (%lu)\r\n", (unsigned long)sCslAckMax, (unsigned long)sCslAckN);
+        return 0;
+    }
+    log_out("csl tx: timed %lu, late %lu, skipped %lu", (unsigned long)sCslTxTimed,
+            (unsigned long)sCslTxLate, (unsigned long)sCslTxSkipped);
+    log_out(", far %lu, latest %lu us (skip over %lu us)\r\n", (unsigned long)sCslTxFar,
+            (unsigned long)sCslTxLateMax, (unsigned long)OT_PORT_CSL_TX_LATE_MAX_US);
+    return 0;
+}
+
+const sh_cmd_t g_cli_cmd_csltx STATIC_CLI_CMD_ATTRIBUTE = {
+    .pCmd_name   = "csltx",
+    .pDescription = "CSL transmit timing (csltx [clear|log])",
+    .cmd_exec    = cli_cmd_csltx,
+};
+#endif
+#endif
+
+/* Keep the RF processor awake through the security step of a timed CSL IE
+ * frame. It goes to sleep when left alone for about a millisecond, and a
+ * send command that meets it asleep puts the frame on air ~0.5 ms late. Set
+ * only around radioProcessTransmitSecurity() below; crypto/aes_alt.c reads
+ * the radio clock before every AES block while it is set. */
+volatile bool otPortCslIeTxEncrypting;
+
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE && OT_PORT_CSL_IE_TIMED_TX && (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+#define CSL_IE_TIMED 1
+/* A frame carrying our CSL IE: everything that takes a varying time is done
+ * before its send time. This is the time from the send command to air, us;
+ * 0 = the parent's lead (cslTxLead). */
+#ifndef OT_PORT_CSL_IE_TX_LEAD_US
+#define OT_PORT_CSL_IE_TX_LEAD_US 0
+#endif
+
+/* Each such frame, for "cslie log": when it was planned on air, and when it
+ * really was, worked back from the radio's ACK stamp. Radio time, us. */
+#define CSL_IE_LOG_N 32
+typedef struct {
+    uint32_t air;  /* planned on-air time: its phase is in the IE */
+    uint32_t fire; /* planned send time */
+    uint32_t send; /* the work done, ready to send */
+    uint32_t ack;  /* ACK stamp (corrected radio time), 0 = no ACK */
+    uint8_t  len;  /* our PSDU length with FCS */
+    uint8_t  ack_len;
+    uint8_t  pwr;  /* RF power state before the work (see rfPowerState) */
+    uint8_t  seq;
+    /* where the work's time goes, for "cslie steps" (2026-12-20: frames go
+     * on air ~0.5 ms late when the work leaves under ~1.25 ms before the
+     * send). us since the send time was chosen, 0xFFFF = more: */
+    uint16_t d[4];     /* after: channel set, wake-up + CSL IE, frame counter
+                          read, security */
+    uint16_t d_cmd;    /* time spent in the send command call */
+    uint8_t  pwr_send; /* RF power state right before the send command */
+} csl_ie_rec_t;
+/* only logging: no effect on when the frame is sent */
+#define CSL_IE_STAMP(i)                                                         \
+    do                                                                          \
+    {                                                                           \
+        if (cslIeTimed)                                                         \
+        {                                                                       \
+            uint32_t el = otPlatAlarmMicroGetNow() - (cslIeFire - OT_PORT_CSL_IE_TX_MARGIN_US); \
+            cslIeD[i]   = el > 0xFFFF ? 0xFFFF : (uint16_t)el;                  \
+        }                                                                       \
+    } while (0)
+static csl_ie_rec_t     sCslIeLog[CSL_IE_LOG_N];
+static uint32_t         sCslIeLogN, sCslIeLate, sCslIeLateMax, sCslIeNoAck;
+static volatile int32_t sCslIeLogOpen = -1; /* entry waiting for its ACK */
+static int32_t          sCslIeErrMin = INT32_MAX, sCslIeErrMax = INT32_MIN;
+static int32_t          sCslIeErrSum;
+static uint32_t         sCslIeErrN;
+/* The send-to-air time follows the IE frames' own on-air error (1/8 each).
+ * Frames over CSL_IE_ADAPT_MAX_LEN bytes are left out. us, added to the lead. */
+#define CSL_IE_ADAPT_MAX_LEN 100
+#define CSL_IE_ADAPT_MAX_US  500
+#define CSL_IE_ADAPT_DIV     8
+static int32_t sCslIeLeadAdj;
+
+/* Our frame's SHR start minus the planned time. The ACK stamp is 130 us after
+ * the ACK ends (as for the ACK timestamp in _TxDoneEvent); the ACK starts 192
+ * us (turnaround) after our frame ends; a frame is (6 + PSDU) bytes of 32 us. */
+static int32_t cslIeErr(const csl_ie_rec_t *r)
+{
+    uint32_t ackShr = r->ack - 130 - (6 + (uint32_t)r->ack_len) * 32;
+    uint32_t ourShr = ackShr - 192 - (6 + (uint32_t)r->len) * 32;
+
+    return (int32_t)(ourShr - r->air);
+}
+
+/* Called with the ACK stamp of the frame just sent, or 0 when there was none. */
+static void cslIeAckSeen(uint32_t aAck, uint8_t aAckLen)
+{
+    int32_t open = sCslIeLogOpen;
+
+    if (open < 0)
+    {
+        return;
+    }
+    sCslIeLogOpen = -1;
+    if (aAck == 0)
+    {
+        sCslIeNoAck++;
+        return;
+    }
+    csl_ie_rec_t *r = &sCslIeLog[open];
+    int32_t       e;
+
+    r->ack     = aAck;
+    r->ack_len = aAckLen;
+    e          = cslIeErr(r);
+    if (r->len <= CSL_IE_ADAPT_MAX_LEN && e > -2000 && e < 2000)
+    {
+        /* + e: on air later than planned: the lead was too short */
+        int32_t adj = sCslIeLeadAdj + e / CSL_IE_ADAPT_DIV;
+
+        sCslIeLeadAdj = adj > CSL_IE_ADAPT_MAX_US ? CSL_IE_ADAPT_MAX_US
+                      : adj < -CSL_IE_ADAPT_MAX_US ? -CSL_IE_ADAPT_MAX_US : adj;
+    }
+    if (e > -100000 && e < 100000)
+    {
+        sCslIeErrSum += e;
+        sCslIeErrN++;
+        if (e < sCslIeErrMin)
+        {
+            sCslIeErrMin = e;
+        }
+        if (e > sCslIeErrMax)
+        {
+            sCslIeErrMax = e;
+        }
+    }
+}
+
+#if defined(CONFIG_BUILD_COMPONENT_CLI)
+static int cli_cmd_cslie(int argc, char **argv, cb_shell_out_t log_out, void *pExtra)
+{
+    OT_UNUSED_VARIABLE(pExtra);
+    if (argc > 1 && strcmp(argv[1], "clear") == 0)
+    {
+        sCslIeLogN = sCslIeLate = sCslIeLateMax = sCslIeNoAck = 0;
+        sCslIeErrSum = 0;
+        sCslIeErrN   = 0;
+        sCslIeErrMin = INT32_MAX;
+        sCslIeErrMax = INT32_MIN;
+        log_out("cslie cleared\r\n");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "log") == 0)
+    {
+        static const char pwr_ch[4] = {'t', 'D', 'S', 'N'};
+        uint32_t          n = sCslIeLogN < CSL_IE_LOG_N ? sCslIeLogN : CSL_IE_LOG_N;
+
+        log_out("frames with our CSL IE (us). slack: send time minus the work's end\r\n"
+                "(< 0: late). err: on air (from the ACK stamp) minus planned.\r\n"
+                "pwr: RF power state before the work (N normal, S sleep, D deep sleep)\r\n");
+        log_out("         air  slack    err len ack seq pwr\r\n");
+        for (uint32_t i = 0; i < n; i++)
+        {
+            const csl_ie_rec_t *r = &sCslIeLog[(sCslIeLogN - n + i) % CSL_IE_LOG_N];
+
+            log_out("%12lu %6ld", (unsigned long)r->air, (long)(int32_t)(r->fire - r->send));
+            if (r->ack)
+            {
+                log_out(" %6ld", (long)cslIeErr(r));
+            }
+            else
+            {
+                log_out("      -");
+            }
+            /* the shell passes at most 3 arguments through (printf(fmt) only) */
+            log_out(" %3u %3u %3u", (unsigned)r->len, (unsigned)r->ack_len, (unsigned)r->seq);
+            log_out("   %c\r\n", r->pwr < 4 ? pwr_ch[r->pwr] : '?');
+        }
+    }
+    if (argc > 1 && strcmp(argv[1], "steps") == 0)
+    {
+        static const char pwr_ch[4] = {'t', 'D', 'S', 'N'};
+        uint32_t          n = sCslIeLogN < CSL_IE_LOG_N ? sCslIeLogN : CSL_IE_LOG_N;
+
+        /* the shell passes at most 3 arguments through (printf(fmt) only) */
+        log_out("steps: us since the send time was chosen, after each step of the\r\n"
+                "work: chan (channel set), ie (wake-up + CSL IE), fc (frame counter\r\n"
+                "read), sec (security), ready (frame copied; then the wait). cmd: us\r\n"
+                "in the send command. pwr: RF power state before the work / before\r\n"
+                "the send. err: on air minus planned\r\n");
+        log_out("step air chan ie fc sec ready cmd pwr len err\r\n");
+        for (uint32_t i = 0; i < n; i++)
+        {
+            const csl_ie_rec_t *r = &sCslIeLog[(sCslIeLogN - n + i) % CSL_IE_LOG_N];
+
+            log_out("step %lu %u %u", (unsigned long)r->air, (unsigned)r->d[0], (unsigned)r->d[1]);
+            log_out(" %u %u %ld", (unsigned)r->d[2], (unsigned)r->d[3],
+                    (long)(int32_t)(r->send - (r->fire - OT_PORT_CSL_IE_TX_MARGIN_US)));
+            log_out(" %u %c%c", (unsigned)r->d_cmd, r->pwr < 4 ? pwr_ch[r->pwr] : '?',
+                    r->pwr_send < 4 ? pwr_ch[r->pwr_send] : '?');
+            if (r->ack)
+            {
+                log_out(" %u %ld\r\n", (unsigned)r->len, (long)cslIeErr(r));
+            }
+            else
+            {
+                log_out(" %u -\r\n", (unsigned)r->len);
+            }
+        }
+        log_out("steps end\r\n");
+        return 0;
+    }
+    log_out("csl ie: frames %lu, late %lu (latest %lu us)", (unsigned long)sCslIeLogN,
+            (unsigned long)sCslIeLate, (unsigned long)sCslIeLateMax);
+    log_out(", no ack %lu, lead %ld us", (unsigned long)sCslIeNoAck,
+            (long)(OT_PORT_CSL_IE_TX_LEAD_US + sCslIeLeadAdj));
+    if (sCslIeErrN)
+    {
+        log_out(", err min %ld avg %ld", (long)sCslIeErrMin, (long)(sCslIeErrSum / (int32_t)sCslIeErrN));
+        log_out(" max %ld (%lu)", (long)sCslIeErrMax, (unsigned long)sCslIeErrN);
+    }
+    log_out("\r\n");
+    return 0;
+}
+
+const sh_cmd_t g_cli_cmd_cslie STATIC_CLI_CMD_ATTRIBUTE = {
+    .pCmd_name    = "cslie",
+    .pDescription = "timing of frames with our CSL IE (cslie [clear|log|steps])",
+    .cmd_exec     = cli_cmd_cslie,
+};
+#endif
+#endif
+
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
+/* CSL clock tracking. Every frame received in a CSL window is a measurement:
+ * its timestamp minus the sample time it was sent for, over the time since
+ * our last frame. The radio clock correction (ot_alarm.c) is moved by a part
+ * of that each time. Only the time the host MCU was asleep is corrected: the
+ * radio clock runs at a steady rate then; awake it does not. 1 = on. */
+#ifndef OT_PORT_CSL_CLOCK_TRACK
+#define OT_PORT_CSL_CLOCK_TRACK 0
+#endif
+#if OT_PORT_CSL_CLOCK_TRACK
+#define CSL_TRACK_MIN_T_US   500000UL   /* shorter: the rate is too noisy */
+#define CSL_TRACK_MAX_T_US   120000000UL
+#define CSL_TRACK_MAX_ERR_US 4000       /* larger: not a frame for that sample */
+#define CSL_TRACK_GAIN_PCT   30         /* part of the measured error taken off */
+#define CSL_TRACK_STEP_PPB   50000      /* largest change per frame */
+#define CSL_TRACK_MIN_SLEEP_US 200000UL /* less time asleep says nothing of that rate */
+#define CSL_TRACK_MIN_SLEEP_PCT 50      /* asleep for less of the gap: not used */
+#define CSL_TRACK_MAX_PPB    600000     /* largest correction */
+#define CSL_TRACK_LOG_N      32
+
+typedef struct {
+    uint32_t ts;  /* frame timestamp (corrected) */
+    uint32_t t;   /* since our last acknowledged frame, us */
+    int32_t  err; /* timestamp minus its sample time, us */
+    int32_t  ppb; /* correction of the time awake after this frame */
+    int32_t  sppb; /* correction of the time asleep after this frame */
+    uint32_t slp; /* of t, the time asleep, us */
+    uint8_t  len;
+    uint8_t  used;
+} csl_track_rec_t;
+static csl_track_rec_t sCslTrackLog[CSL_TRACK_LOG_N];
+static uint32_t        sCslTrackN, sCslTrackUsed;
+static volatile uint32_t sCslSyncCor;   /* ACK of our last frame (corrected) */
+static volatile uint32_t sCslSyncSleep; /* total time asleep at that ACK */
+static volatile bool     sCslSyncValid;
+static bool              sCslTrackOn = true;
+
+/* A frame received while CSL is on: measure, and move the correction. Runs in
+ * the radio task (the correction reads the radio clock). */
+static void cslTrackFrame(const otRadioFrame *aFrame)
+{
+    if (sCslPeriod == 0 || !sCslSyncValid)
+    {
+        return;
+    }
+    uint32_t ts  = (uint32_t)aFrame->mInfo.mRxInfo.mTimestamp;
+    int32_t  per = (int32_t)(sCslPeriod * OT_US_PER_TEN_SYMBOLS);
+    int32_t  d   = (int32_t)(ts - sCslSampleTime);
+    /* the sample this frame was sent for: the nearest one */
+    int32_t n   = (d >= 0 ? d + per / 2 : d - per / 2) / per;
+    int32_t err = d - n * per;
+    uint32_t t  = ts - sCslSyncCor;
+    csl_track_rec_t *r = &sCslTrackLog[sCslTrackN % CSL_TRACK_LOG_N];
+
+    memset(r, 0, sizeof(*r));
+    r->ts  = ts;
+    r->t   = t;
+    r->err = err;
+    uint32_t slp = otPortRtcSleepUs() - sCslSyncSleep; /* asleep since the sync */
+
+    if (slp > t)
+    {
+        slp = t;
+    }
+    r->len  = (uint8_t)aFrame->mLength;
+    r->slp  = slp;
+    r->ppb  = otPortRtcPpbGet();
+    r->sppb = otPortRtcSleepPpbGet();
+    sCslTrackN++;
+    if (!sCslTrackOn || t < CSL_TRACK_MIN_T_US || t > CSL_TRACK_MAX_T_US ||
+        err > CSL_TRACK_MAX_ERR_US || err < -CSL_TRACK_MAX_ERR_US)
+    {
+        return;
+    }
+    /* Learn only from gaps spent mostly asleep, and correct only the time
+     * asleep: err = (asleep rate left) * asleep + (what the time awake is off
+     * by, not corrected). + err: the frame came late, our clock ran fast. */
+    if (slp < CSL_TRACK_MIN_SLEEP_US || (uint64_t)slp * 100 < (uint64_t)t * CSL_TRACK_MIN_SLEEP_PCT)
+    {
+        return;
+    }
+    double  xs   = (double)slp / 1e6;                                     /* s asleep */
+    int32_t step = (int32_t)((double)err * CSL_TRACK_GAIN_PCT / 100.0 / xs * 1000.0); /* ppb */
+    int32_t sppb = otPortRtcSleepPpbGet();
+
+    if (step > CSL_TRACK_STEP_PPB)
+    {
+        step = CSL_TRACK_STEP_PPB;
+    }
+    if (step < -CSL_TRACK_STEP_PPB)
+    {
+        step = -CSL_TRACK_STEP_PPB;
+    }
+    sppb += step;
+    if (sppb > CSL_TRACK_MAX_PPB)
+    {
+        sppb = CSL_TRACK_MAX_PPB;
+    }
+    if (sppb < -CSL_TRACK_MAX_PPB)
+    {
+        sppb = -CSL_TRACK_MAX_PPB;
+    }
+    otPortRtcSleepPpbSet(sppb);
+    r->sppb = sppb;
+    r->used = 1;
+    sCslTrackUsed++;
+}
+
+#if defined(CONFIG_BUILD_COMPONENT_CLI)
+static int cli_cmd_csltrack(int argc, char **argv, cb_shell_out_t log_out, void *pExtra)
+{
+    OT_UNUSED_VARIABLE(pExtra);
+    if (argc > 1 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0))
+    {
+        sCslTrackOn = strcmp(argv[1], "on") == 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "clear") == 0)
+    {
+        sCslTrackN = sCslTrackUsed = 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "reset") == 0)
+    {
+        sCslTrackN = sCslTrackUsed = 0; /* start over from no correction */
+        otPortRtcPpbSet(0);
+        otPortRtcSleepPpbSet(0);
+    }
+    if (argc > 1 && strcmp(argv[1], "log") == 0)
+    {
+        uint32_t n = sCslTrackN < CSL_TRACK_LOG_N ? sCslTrackN : CSL_TRACK_LOG_N;
+
+        log_out("CSL frames (us): err = timestamp minus its sample time, t = since\r\n"
+                "our last acknowledged frame, asleep = of t in low power. Clock\r\n"
+                "correction after the frame (ppb): of the time awake (fixed), of the\r\n"
+                "time asleep (learnt from gaps at least half asleep). used: learnt from\r\n");
+        log_out("          ts         t    err    awake   asleep(ppb)  asleep(us) len used\r\n");
+        for (uint32_t i = 0; i < n; i++)
+        {
+            const csl_track_rec_t *r = &sCslTrackLog[(sCslTrackN - n + i) % CSL_TRACK_LOG_N];
+
+            /* the shell passes at most 3 arguments through */
+            log_out("%12lu %9lu %6ld", (unsigned long)r->ts, (unsigned long)r->t, (long)r->err);
+            log_out(" %8ld %8ld %12lu", (long)r->ppb, (long)r->sppb, (unsigned long)r->slp);
+            log_out(" %3u %u\r\n", (unsigned)r->len, (unsigned)r->used);
+        }
+    }
+    log_out("csl track: %s, frames %lu, used %lu", sCslTrackOn ? "on" : "off", (unsigned long)sCslTrackN,
+            (unsigned long)sCslTrackUsed);
+    log_out(", correction %ld ppb, asleep %ld ppb\r\n", (long)otPortRtcPpbGet(), (long)otPortRtcSleepPpbGet());
+    return 0;
+}
+
+const sh_cmd_t g_cli_cmd_csltrack STATIC_CLI_CMD_ATTRIBUTE = {
+    .pCmd_name    = "csltrack",
+    .pDescription = "CSL clock tracking (csltrack [on|off|clear|reset|log])",
+    .cmd_exec     = cli_cmd_csltrack,
+};
+#endif
+#endif
 #endif
 
 /**
@@ -905,10 +1555,51 @@ exit:
  * @return otError                      OT_ERROR_NONE               Successfully transitioned to Transmit.
  *                                      OT_ERROR_INVALID_STATE      The radio was not in Receive state.
  */
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
+/* 1 = send each window to the radio once and book it again right after a
+ * transmission; 0 = pass every OpenThread request straight to the radio. */
+#ifndef OT_PORT_RX_AT_ONCE
+#define OT_PORT_RX_AT_ONCE 1
+#endif
+/* Receive-at state, see otPlatRadioReceiveAt(). */
+static bool     sRxAtValid;   /* the window below is booked on the radio */
+static bool     sRxAtRebook;  /* it was booked before the last transmission */
+static uint8_t  sRxAtChannel;
+static uint32_t sRxAtStart;
+static uint32_t sRxAtDuration;
+/* Counters read by the "csltime" CLI command (test build). */
+uint32_t otPortRxAtSent;      /* receive-at commands sent to the radio */
+uint32_t otPortRxAtLate;      /* ... sent less than 2 ms before the window start */
+uint32_t otPortRxAtRebook;    /* ... sent again right after a transmission */
+
+/* A transmission seems to drop the radio's pending receive reservation, and
+ * OpenThread books the window again only later, often too late for a 200 us
+ * lead. Book it again as soon as the transmission is done. */
+static void rxAtRebookAfterTx(void)
+{
+    if (sRxAtRebook && !sRxAtValid &&
+        (int32_t)(sRxAtStart + sRxAtDuration - (uint32_t)otPlatTimeGet()) > 0)
+    {
+        lmac15p4_csl_receive_at_set(otPortRtcCorToRaw(sRxAtStart), sRxAtDuration);
+        sRxAtValid = true;
+        otPortRxAtSent++;
+        otPortRxAtRebook++;
+    }
+    sRxAtRebook = false;
+}
+#endif
+
 otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
 {
     OT_UNUSED_VARIABLE(aInstance);
     OT_UNUSED_VARIABLE(aFrame);
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
+#if OT_PORT_RX_AT_ONCE
+    /* a transmission seems to drop the radio's pending receive reservation */
+    sRxAtRebook = sRxAtValid;
+    sRxAtValid  = false;
+#endif
+#endif
 
     assert(aInstance != NULL);
     assert(aFrame != NULL);
@@ -919,6 +1610,92 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
     uint8_t temp[OT_RADIO_FRAME_MAX_SIZE + 4];    
 
     otError error = OT_ERROR_INVALID_STATE;
+
+#ifdef OT_PORT_CSL_TX_MAX_CSMA_BACKOFFS
+    setTxCsmaBackoffs(aFrame); /* before the wait: it takes time */
+#endif
+#if (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+    uint32_t callNow = (uint32_t)otPlatRadioGetNow(aInstance);
+    uint8_t  callPwr = rfPowerState();
+    uint32_t cslTxLate = waitForCslTxTime(aInstance, aFrame);
+    bool     cslTimed  = aFrame->mInfo.mTxInfo.mTxDelayBaseTime != 0 || aFrame->mInfo.mTxInfo.mTxDelay != 0;
+    uint32_t alarmLag  = 0;
+
+    if (cslTimed)
+    {
+#if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
+        uint32_t tgt;
+        uint8_t  arms;
+        bool     awake;
+
+        ot_alarmMicroDebug(&tgt, &arms, &awake);
+        alarmLag = callNow - tgt;
+        if (alarmLag > 1000000)
+        {
+            alarmLag = 0; /* no alarm behind this call */
+        }
+#endif /* without the microsecond timer (RCP) there is no alarm to compare with */
+        sCslLagSum += alarmLag;
+        if (alarmLag > sCslLagMax)
+        {
+            sCslLagMax = alarmLag;
+        }
+        if (cslTxLate > 0)
+        {
+            csl_tx_rec_t *r = &sCslTxLog[sCslTxLogN % CSL_TX_LOG_N];
+
+            memset(r, 0, sizeof(*r));
+            r->target    = aFrame->mInfo.mTxInfo.mTxDelayBaseTime + aFrame->mInfo.mTxInfo.mTxDelay;
+            r->call      = callNow;
+            r->late      = cslTxLate;
+            r->alarm_lag = alarmLag;
+            r->since_rx  = callNow - sLastRxCor;
+            r->since_txd = callNow - sLastTxCall;
+            r->len       = aFrame->mLength;
+            r->seq       = otMacFrameGetSequence(aFrame);
+            r->pwr       = callPwr;
+            r->skipped   = cslTxLate > OT_PORT_CSL_TX_LATE_MAX_US;
+            sCslTxLogOpen = r->skipped ? -1 : (int32_t)(sCslTxLogN % CSL_TX_LOG_N);
+            sCslTxLogN++;
+        }
+        else
+        {
+            sCslTxLogOpen = -1;
+        }
+    }
+    sLastTxCall = callNow;
+    sCslTxTimedOut = false;
+#endif
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE && OT_PORT_CSL_IE_TIMED_TX && (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+    /* A frame with our CSL IE tells the parent when we listen. Pick the on-air
+     * time now, put its phase in the IE, and send it at that time, the way a
+     * parent sends a CSL frame. */
+    bool     cslIeTimed = false;
+    uint16_t cslIePhase = 0;
+    uint32_t cslIeFire  = 0;
+    uint32_t cslIeAir   = 0;
+    uint8_t  cslIePwr   = 0;
+    uint16_t cslIeD[4]  = {0, 0, 0, 0};
+
+    if (sCslPeriod > 0 && !aFrame->mInfo.mTxInfo.mIsHeaderUpdated &&
+        aFrame->mInfo.mTxInfo.mTxDelayBaseTime == 0 && aFrame->mInfo.mTxInfo.mTxDelay == 0)
+    {
+        uint32_t lead = OT_PORT_CSL_IE_TX_LEAD_US > 0 ? (uint32_t)(OT_PORT_CSL_IE_TX_LEAD_US + sCslIeLeadAdj)
+                                                      : (uint32_t)cslTxLead(aFrame->mLength);
+
+        /* wake the RF processor first: its wake-up (~1.6 ms from deep sleep)
+         * then happens inside the margin instead of between the wait and air */
+        cslIePwr = rfPowerState();
+        RfMcu_HostCtrlAhb(COMM_SUBSYSTEM_HOST_CTRL_WAKE_UP);
+        cslIeFire = otPlatAlarmMicroGetNow() + OT_PORT_CSL_IE_TX_MARGIN_US;
+        cslIeAir  = cslIeFire + lead;
+
+        cslIePhase = cslPhaseAt(cslIeAir + OT_PORT_CSL_IE_TX_OFFSET_US);
+        /* the wait for cslIeFire is right before the send command below, after
+         * the channel, IE, frame counter and security work */
+        cslIeTimed = true;
+    }
+#endif
 
     if (otRadio_var.pTxFrame == NULL) 
     {
@@ -933,29 +1710,68 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
 #endif
         }
     }
+#ifdef CSL_IE_TIMED
+    CSL_IE_STAMP(0);
+#endif
+#if (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+    if (cslTxLate > 0 && otRadio_var.pTxFrame == aFrame)
+    {
+        if (cslTxLate > OT_PORT_CSL_TX_LATE_MAX_US)
+        {
+            /* too late for the child's window: report a channel access
+             * failure, OpenThread sends the frame again in the next slot */
+            sCslTxSkipped++;
+            otPlatRadioTxStarted(aInstance, aFrame);
+            OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_TX_CCA_FAIL);
+            return OT_ERROR_NONE;
+        }
+        sCslTxLate++;
+    }
+#endif
     RfMcu_HostCtrlAhb(COMM_SUBSYSTEM_HOST_CTRL_WAKE_UP);
 #if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
     if(sCslPeriod > 0 && !aFrame->mInfo.mTxInfo.mIsHeaderUpdated)
     {
-        otMacFrameSetCslIe(aFrame, (uint16_t)sCslPeriod, getCslPhase());
+#if OT_PORT_CSL_IE_TIMED_TX && (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+        otMacFrameSetCslIe(aFrame, (uint16_t)sCslPeriod,
+                           cslIeTimed ? cslIePhase : getCslPhase(aFrame->mLength));
+#else
+        otMacFrameSetCslIe(aFrame, (uint16_t)sCslPeriod, getCslPhase(aFrame->mLength));
+#endif
         aFrame->mInfo.mTxInfo.mCsmaCaEnabled = false;
     }
 #endif
+#ifdef CSL_IE_TIMED
+    CSL_IE_STAMP(1);
+#endif
+    /* The RF also takes frame counters (secured enhanced ACKs), and every
+     * transmit below reloads its counter with ours. Catch up before the header
+     * is written, also for unsecured frames, so a value is never reused. */
+    {
+        uint32_t hw_fc = lmac15p4_frame_counter_get();
+
+        OT_ENTER_CRITICAL();
+        /* unsigned difference: a value behind ours wraps to a large number */
+        if (sRfFrameCounterLoaded && (hw_fc - sMacFrameCounter) < RF_FRAME_COUNTER_MAX_AHEAD)
+        {
+            sMacFrameCounter = hw_fc + 1;
+        }
+        OT_EXIT_CRITICAL();
+    }
+#ifdef CSL_IE_TIMED
+    CSL_IE_STAMP(2);
+    otPortCslIeTxEncrypting = cslIeTimed;
+#endif
     radioProcessTransmitSecurity(aFrame);
+#ifdef CSL_IE_TIMED
+    otPortCslIeTxEncrypting = false;
+    CSL_IE_STAMP(3);
+#endif
     if ((otRadio_var.pTxFrame->mPsdu[0] & IEEE802154_ACK_REQUEST))
     {
         tx_control |= TX_CONTROL_ACK_REQUEST_MASK;
     }
     tx_control |= TX_CONTROL_TX_FRAME_COUNTER_MASK;
-    if (otMacFrameIsSecurityEnabled(aFrame))
-    {
-        uint32_t temp_fc = 0U;
-        temp_fc = lmac15p4_frame_counter_get();
-        if (sMacFrameCounter < temp_fc)
-        {
-            sMacFrameCounter = temp_fc + 1;
-        }
-    }
     temp[0] = ((sMacFrameCounter >> 0) & 0xFF);
     temp[1] = ((sMacFrameCounter >> 8) & 0xFF);
     temp[2] = ((sMacFrameCounter >> 16) & 0xFF);
@@ -966,6 +1782,49 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
     {
         tx_control ^= TX_CONTROL_CSMACA_MASK;
     }
+#if (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+    if (cslTimed)
+    {
+        sCslTxSend     = (uint32_t)otPlatRadioGetNow(aInstance);
+        sCslTxTimedOut = true;
+    }
+#endif
+#ifdef CSL_IE_TIMED
+    if (cslIeTimed)
+    {
+        csl_ie_rec_t *r     = &sCslIeLog[sCslIeLogN % CSL_IE_LOG_N];
+        uint32_t      ready = otPlatAlarmMicroGetNow();
+
+        if ((int32_t)(cslIeFire - ready) > 0)
+        {
+            while ((int32_t)(cslIeFire - otPlatAlarmMicroGetNow()) > 0)
+            {
+            }
+        }
+        else
+        {
+            /* the work took longer than the margin: the frame goes out late
+             * and its phase is off by as much (shown by "cslie") */
+            sCslIeLate++;
+            if (ready - cslIeFire > sCslIeLateMax)
+            {
+                sCslIeLateMax = ready - cslIeFire;
+            }
+        }
+        memset(r, 0, sizeof(*r));
+        r->air        = cslIeAir;
+        r->fire       = cslIeFire;
+        r->send       = ready; /* the work's end: slack = fire - send */
+        r->len        = (uint8_t)aFrame->mLength;
+        r->pwr        = cslIePwr;
+        r->seq        = otMacFrameGetSequence(aFrame);
+        memcpy(r->d, cslIeD, sizeof(r->d));
+        r->pwr_send   = rfPowerState();
+        sCslIeLogOpen = (int32_t)(sCslIeLogN % CSL_IE_LOG_N);
+        sCslIeLogN++;
+    }
+    uint32_t cslIeCmd = cslIeTimed ? otPlatAlarmMicroGetNow() : 0;
+#endif
     if(lmac15p4_tx_data_send(0, temp,
                           otRadio_var.pTxFrame->mLength + 2,
                           tx_control,
@@ -975,9 +1834,18 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
         OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_TX_NO_ACK);
     }
     else {
+        sRfFrameCounterLoaded = true;
         hosal_lpm_ioctrl(HOSAL_LPM_SET_POWER_LEVEL, HOSAL_LOW_POWER_LEVEL_NORMAL);
     }
 
+#ifdef CSL_IE_TIMED
+    if (cslIeTimed)
+    {
+        uint32_t el = otPlatAlarmMicroGetNow() - cslIeCmd;
+
+        sCslIeLog[(sCslIeLogN - 1) % CSL_IE_LOG_N].d_cmd = el > 0xFFFF ? 0xFFFF : (uint16_t)el;
+    }
+#endif
     otPlatRadioTxStarted(aInstance, aFrame);
     otRadio_var.tstx = otPlatTimeGet()+1;
     error = OT_ERROR_NONE;
@@ -997,6 +1865,22 @@ otError otPlatRadioEnableCsl(otInstance         *aInstance,
     otError error = OT_ERROR_NONE;
 
     sCslPeriod = aCslPeriod;
+#ifdef OT_PORT_CSL_MAX_FRAME_RETRIES
+    /* The RF retransmits the same bytes, so a retry carries an old CSL phase
+     * (about 4 ms more wrong each time). Limit the retries while CSL is on. */
+    lmac15p4_mac_pib_set(MAC_PIB_UNIT_BACKOFF_PERIOD,
+                         MAC_PIB_MAC_ACK_WAIT_DURATION,
+                         MAC_PIB_MAC_MAX_BE,
+                         MAC_PIB_MAC_MAX_CSMACA_BACKOFFS,
+                         MAC_PIB_MAC_MAX_FRAME_TOTAL_WAIT_TIME,
+                         (sCslPeriod > 0 && !OT_PORT_CSL_SW_RETX)
+                             ? OT_PORT_CSL_MAX_FRAME_RETRIES
+                             : OT_PORT_RF_FRAME_RETRIES,
+                         MAC_PIB_MAC_MIN_BE);
+#ifdef OT_PORT_CSL_TX_MAX_CSMA_BACKOFFS
+    sMaxCsmaBackoffs = MAC_PIB_MAC_MAX_CSMACA_BACKOFFS; /* just written */
+#endif
+#endif
     if (sCslPeriod > 0)
     {
         lmac15p4_csl_receiver_ctrl(1, sCslPeriod);
@@ -1013,16 +1897,32 @@ void otPlatRadioUpdateCslSampleTime(otInstance *aInstance, uint32_t aCslSampleTi
     OT_UNUSED_VARIABLE(aInstance);
 
     sCslSampleTime = aCslSampleTime;
-    lmac15p4_csl_sample_time_update(sCslSampleTime);
+    /* The radio puts "sample time - its now" in the CSL IE of our enhanced
+     * ACKs, sent within a few ms. Keep that difference in corrected time:
+     * shift by the current offset only, do not rescale the whole period. */
+    if (otPortRtcPpbGet() != 0)
+    {
+        uint32_t raw = otPortRtcRawNow();
+        lmac15p4_csl_sample_time_update(raw + (uint32_t)(int32_t)(aCslSampleTime - otPortRtcRawToCor(raw)));
+    }
+    else
+    {
+        lmac15p4_csl_sample_time_update(sCslSampleTime);
+    }
 }
 
 
 #endif // OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
+
 uint8_t otPlatRadioGetCslAccuracy(otInstance *aInstance)
 {
     OT_UNUSED_VARIABLE(aInstance);
     //return spRFBCtrl->csl_accuracy_get();
+#ifdef OT_PORT_CSL_ACCURACY
+    return OT_PORT_CSL_ACCURACY; // ppm, set in CMakeLists
+#else
     return 200;
+#endif
 }
 
 uint8_t otPlatRadioGetCslUncertainty(otInstance *aInstance)
@@ -1031,6 +1931,8 @@ uint8_t otPlatRadioGetCslUncertainty(otInstance *aInstance)
     //return spRFBCtrl->csl_uncertainty_get();
 #ifdef CONFIG_OT_DEVICE_TYPE_RCP
     return 255;
+#elif defined(OT_PORT_CSL_UNCERTAINTY)
+    return OT_PORT_CSL_UNCERTAINTY; // unit 10 us, set in CMakeLists
 #else
     return 250;
 #endif
@@ -1091,11 +1993,47 @@ otError otPlatRadioGetCca(otInstance *aInstance, int8_t *aThreshold, uint16_t *t
     return OT_ERROR_NONE;
 }
 
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
+/* OpenThread schedules each CSL window more than once. Send a window to the
+ * radio only once; a changed start, length or channel is sent again. */
+#define OT_PORT_RX_AT_SAME_US 50
+
+static bool rxAtAlreadyScheduled(otInstance *aInstance, uint8_t aChannel, uint32_t aStart, uint32_t aDuration)
+{
+    uint32_t now = (uint32_t)otPlatRadioGetNow(aInstance);
+    int32_t  dStart = (int32_t)(aStart - sRxAtStart);
+    int32_t  dDuration = (int32_t)(aDuration - sRxAtDuration);
+
+    return sRxAtValid && aChannel == sRxAtChannel &&
+           dStart >= -OT_PORT_RX_AT_SAME_US && dStart <= OT_PORT_RX_AT_SAME_US &&
+           dDuration >= -OT_PORT_RX_AT_SAME_US && dDuration <= OT_PORT_RX_AT_SAME_US &&
+           (int32_t)(sRxAtStart + sRxAtDuration - now) > 0;
+}
+#endif
+
 otError otPlatRadioReceiveAt(otInstance *aInstance,
                                                      uint8_t     aChannel,
                                                      uint32_t    aStart,
                                                      uint32_t    aDuration)
 {
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
+#if OT_PORT_RX_AT_ONCE
+    if (rxAtAlreadyScheduled(aInstance, aChannel, aStart, aDuration))
+    {
+        return OT_ERROR_NONE;
+    }
+#endif
+    sRxAtValid    = true;
+    sRxAtRebook   = false;
+    sRxAtChannel  = aChannel;
+    sRxAtStart    = aStart;
+    sRxAtDuration = aDuration;
+    otPortRxAtSent++;
+    if ((int32_t)(aStart - (uint32_t)otPlatRadioGetNow(aInstance)) < 2000)
+    {
+        otPortRxAtLate++;
+    }
+#endif
     if (aChannel != sCurrentChannel)
     {
         sCurrentChannel = aChannel;
@@ -1105,7 +2043,7 @@ otError otPlatRadioReceiveAt(otInstance *aInstance,
         lmac15p4_channel_set((lmac154_channel_t)(sCurrentChannel - kMinChannel));
 #endif
     }
-    lmac15p4_csl_receive_at_set(aStart, aDuration);
+    lmac15p4_csl_receive_at_set(otPortRtcCorToRaw(aStart), aDuration);
     return OT_ERROR_NONE;
 }
 
@@ -1234,6 +2172,9 @@ void ot_radioTask(ot_system_event_t trxEvent)
             txframe = otRadio_var.pTxFrame;
             otRadio_var.pTxFrame = NULL;
             otRadio_var.tstx = 0;
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1) && OT_PORT_RX_AT_ONCE
+            rxAtRebookAfterTx();
+#endif
 
             if (trxEvent & OT_SYSTEM_EVENT_RADIO_TX_DONE_NO_ACK_REQ) 
             {
@@ -1273,18 +2214,23 @@ void ot_radioTask(ot_system_event_t trxEvent)
 
         if (pframe) 
         {
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE && OT_PORT_CSL_CLOCK_TRACK
+            cslTrackFrame(&pframe->frame);
+#endif
             otPlatRadioReceiveDone(otRadio_var.aInstance, &pframe->frame, OT_ERROR_NONE);
 
             OT_ENTER_CRITICAL();
             utils_dlist_add_tail(&pframe->dlist, &otRadio_var.frameList);
             otRadio_var.dbgFrameNum ++;
+            bool more = !utils_dlist_empty(&otRadio_var.rxFrameList);
+            OT_EXIT_CRITICAL();
 
-            if (!utils_dlist_empty(&otRadio_var.rxFrameList)) 
+            /* vTaskDelay() must not be called inside a critical section. */
+            if (more)
             {
                 vTaskDelay(5);
                 OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_RX_DONE);
             }
-            OT_EXIT_CRITICAL();
         }
         else
         {
@@ -1315,6 +2261,12 @@ static void _TxDoneEvent(uint32_t tx_status)
     if (otRadio_var.pTxFrame) 
     {      
         txframe = otRadio_var.pTxFrame;
+#ifdef CSL_IE_TIMED
+        if (0x40 != tx_status && 0x80 != tx_status)
+        {
+            cslIeAckSeen(0, 0);
+        }
+#endif
         if (0 == tx_status) 
         {
             OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_TX_DONE_NO_ACK_REQ);
@@ -1332,17 +2284,82 @@ static void _TxDoneEvent(uint32_t tx_status)
         }
         else if (0x40 == tx_status || 0x80 == tx_status) 
         {
-            otRadio_var.pAckFrame->mLength = lmac15p4_read_ack((uint8_t *)otRadio_var.pAckFrame->mPsdu, (uint8_t *)&ack_now32Time, 0, (uint8_t *)&ack_rssi);
-            otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp = longtime_to_longlong_time(&ack_prev32Time, ack_now32Time, &ack_timerWraps);
-#if defined(CONFIG_OT_BAND_SUBG_915)
-            otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp -= OT_BAND_ACK_TS_ADJUST_US(otRadio_var.pAckFrame->mLength);
-#elif defined(CONFIG_OT_BAND_2P4G)
-            otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp -= (130 + (otRadio_var.pAckFrame->mLength + 1) * 32);
+            /* lmac15p4_read_ack() has no size limit and the length is one
+             * byte, so read into a buffer that always fits, then check. */
+            static uint8_t ack_buf[256];
+            uint32_t ack_len = lmac15p4_read_ack(ack_buf, (uint8_t *)&ack_now32Time, 0, (uint8_t *)&ack_rssi);
+            ack_now32Time = otPortRtcRawToCor(ack_now32Time); /* radio time -> corrected */
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE && OT_PORT_CSL_CLOCK_TRACK
+            if (sCslPeriod > 0 && ack_len >= 3 && ack_len <= OTRADIO_MAX_PSDU)
+            {
+                sCslSyncCor   = ack_now32Time; /* the parent re-syncs on this frame */
+                sCslSyncSleep = otPortRtcSleepUs();
+                sCslSyncValid = true;
+            }
+#endif
+#ifdef CSL_IE_TIMED
+            cslIeAckSeen(ack_len >= 3 && ack_len <= OTRADIO_MAX_PSDU ? ack_now32Time : 0, (uint8_t)ack_len);
+#endif
+#if (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+            if (sCslTxTimedOut)
+            {
+                uint32_t toAck = ack_now32Time - sCslTxSend;
+
+                sCslTxTimedOut = false;
+                if (toAck < 100000)
+                {
+                    sCslAckSum += toAck;
+                    sCslAckN++;
+                    if (toAck < sCslAckMin)
+                    {
+                        sCslAckMin = toAck;
+                    }
+                    if (toAck > sCslAckMax)
+                    {
+                        sCslAckMax = toAck;
+                    }
+                    if (sCslTxLogOpen >= 0)
+                    {
+                        sCslTxLog[sCslTxLogOpen].to_ack = toAck;
+                    }
+                }
+                sCslTxLogOpen = -1;
+            }
 #endif
 
+            /* 3 = FCF + sequence number */
+            if (ack_len < 3 || ack_len > OTRADIO_MAX_PSDU)
+            {
+                OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_TX_NO_ACK);
+            }
+            else
+            {
+                memcpy(otRadio_var.pAckFrame->mPsdu, ack_buf, ack_len);
+                otRadio_var.pAckFrame->mLength = ack_len;
+                /* ack_rssi is the RSSI magnitude (40 means -40 dBm).
+                 * 127: not filled by the HAL, 0: not reported. */
+                if (ack_rssi == 0 || ack_rssi >= 127)
+                {
+                    otRadio_var.pAckFrame->mInfo.mRxInfo.mRssi = OT_RADIO_RSSI_INVALID;
+                    otRadio_var.pAckFrame->mInfo.mRxInfo.mLqi = 0;
+                }
+                else
+                {
+                    uint8_t mag = (ack_rssi > RAFAEL_RECEIVE_SENSITIVITY) ? RAFAEL_RECEIVE_SENSITIVITY : ack_rssi;
 
-            OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_TX_ACKED);
-            // otPlatRadioTxDone(otRadio_var.aInstance, txframe, otRadio_var.pAckFrame, OT_ERROR_NONE);
+                    otRadio_var.pAckFrame->mInfo.mRxInfo.mRssi = -(int8_t)ack_rssi;
+                    otRadio_var.pAckFrame->mInfo.mRxInfo.mLqi = ((RAFAEL_RECEIVE_SENSITIVITY - mag) * 0xFF) / RAFAEL_RECEIVE_SENSITIVITY;
+                }
+                otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp = longtime_to_longlong_time(&ack_prev32Time, ack_now32Time, &ack_timerWraps);
+#if defined(CONFIG_OT_BAND_SUBG_915)
+                otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp -= OT_BAND_ACK_TS_ADJUST_US(otRadio_var.pAckFrame->mLength);
+#elif defined(CONFIG_OT_BAND_2P4G)
+                otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp -= (130 + (otRadio_var.pAckFrame->mLength + 1) * 32);
+#endif
+
+                OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_TX_ACKED);
+                // otPlatRadioTxDone(otRadio_var.aInstance, txframe, otRadio_var.pAckFrame, OT_ERROR_NONE);
+            }
         }
         hosal_lpm_ioctrl(HOSAL_LPM_SET_POWER_LEVEL, HOSAL_LOW_POWER_LEVEL_SLEEP0);
     }
@@ -1370,6 +2387,7 @@ static void _RxDoneEvent(uint16_t packet_length, uint8_t *rx_data_address,
     static uint8_t rx_done_cnt = 0;
     uint8_t pending_bit_status = 0;
 
+
 #if defined(CONFIG_OT_BAND_SUBG_915)
     /* Sub-G O-QPSK: the RUCI rx control field has rssi = 0. The RSSI is the last
      * byte of the event, signed dBm (the PSDU is packet_length - 9 bytes after the
@@ -1382,7 +2400,11 @@ static void _RxDoneEvent(uint16_t packet_length, uint8_t *rx_data_address,
     }
 #endif
 
-    if (crc_status == 0)
+    /* packet_length = 8 byte header + PSDU + 1; drop anything that would
+     * underflow the copy below or overrun the RX buffer. Checked here, not
+     * with an early return, so that rx_done_cnt below still advances. */
+    if (crc_status == 0 && packet_length >= 9 + IEEE802154_MIN_LENGTH &&
+        packet_length <= 9 + OTRADIO_MAX_PSDU)
     {
         OT_ENTER_CRITICAL();
         if (!utils_dlist_empty(&otRadio_var.frameList))
@@ -1396,6 +2418,10 @@ static void _RxDoneEvent(uint16_t packet_length, uint8_t *rx_data_address,
         if (p) 
         {
             lmac15p4_rx_rtc_time_read(rx_done_cnt, &rx_now32Time);
+            rx_now32Time = otPortRtcRawToCor(rx_now32Time); /* radio time -> corrected */
+#if (OT_PORT_CSL_TX_LEAD_BASE_US > 0)
+            sLastRxCor   = rx_now32Time;
+#endif
             // rx_now32Time = otPlatAlarmMicroGetNow();
             // rx_now32Time = otPlatTimeGet() - (255 *10);
             p->frame.mInfo.mRxInfo.mTimestamp = longtime_to_longlong_time(&rx_prev32Time, rx_now32Time, &rx_timerWraps);
@@ -1449,7 +2475,7 @@ static void _RxDoneEvent(uint16_t packet_length, uint8_t *rx_data_address,
 
             OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_RX_DONE);
         }
-        else 
+        else
         {
             OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_RX_NO_BUFF);
         }
@@ -1559,10 +2585,12 @@ static int _cli_cmd_mac_csma(int argc, char **argv, cb_shell_out_t log_out, void
         min_be = utility_strtol(argv[2], 0);
         backoffs = utility_strtol(argv[3], 0);
         /* code */
-        lmac15p4_mac_pib_set(320, 544, 
-                            max_be, 
-                            backoffs, 
-                            16416, 4, 
+        lmac15p4_mac_pib_set(MAC_PIB_UNIT_BACKOFF_PERIOD,
+                            MAC_PIB_MAC_ACK_WAIT_DURATION,
+                            max_be,
+                            backoffs,
+                            MAC_PIB_MAC_MAX_FRAME_TOTAL_WAIT_TIME,
+                            OT_PORT_RF_FRAME_RETRIES,
                             min_be);
         log_out("Set csma parameter[%d %d %d] done\r\n",max_be, min_be, backoffs);
         

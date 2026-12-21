@@ -30,6 +30,7 @@ static StaticQueue_t stackLock;
 
 // static StackType_t ot_stackTask_stack[OT_TASK_SIZE];
 
+
 __attribute__((weak)) void otrAppProcess(ot_system_event_t sevent) {}
 
 void otTaskletsSignalPending(otInstance* aInstance) {
@@ -54,8 +55,10 @@ void otSysProcessDrivers(otInstance* aInstance) {
 
 void otSysEventSignalPending(void) {
     if (xPortIsInsideInterrupt()) {
-        BaseType_t pxHigherPriorityTaskWoken = pdTRUE;
+        BaseType_t pxHigherPriorityTaskWoken = pdFALSE;
         vTaskNotifyGiveFromISR(ot_taskHandle, &pxHigherPriorityTaskWoken);
+        /* without this the OT task only runs at the next tick (up to 1 ms) */
+        portYIELD_FROM_ISR(pxHigherPriorityTaskWoken);
     } else {
         xTaskNotifyGive(ot_taskHandle);
     }
@@ -97,7 +100,12 @@ static void otrStackTask(void* aContext) {
     );
 
     while (true) {
+#ifdef CONFIG_HOSAL_SOC_IDLE_SLEEP
+        /* a 1-tick timeout would keep the tickless idle task from sleeping */
+        if (ulTaskNotifyTake(pdFALSE, portMAX_DELAY) != 0) {
+#else
         if (ulTaskNotifyTake(pdFALSE, 1) != 0) {
+#endif
             otTaskletsProcess(ot_instance);
             otSysProcessDrivers(ot_instance);
 #ifdef CONFIG_OT_RCP_EZMESH

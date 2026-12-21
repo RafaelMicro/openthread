@@ -2,6 +2,8 @@
 #include <string.h>
 #include "hosal_crypto_aes.h"
 #include "log.h"
+#include <openthread/platform/alarm-micro.h>
+#include "openthread_port.h"
 
 void mbedtls_aes_init(mbedtls_aes_context* ctx) {
     // log_info("%s", __func__);
@@ -59,6 +61,14 @@ int mbedtls_aes_crypt_ecb(mbedtls_aes_context* ctx, int mode,
     aes_dev->key_ptr = ctx->key;
     aes_dev->in_ptr = (uint8_t*)input;
     aes_dev->out_ptr = (uint8_t*)output;
+#if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
+    if (otPortCslIeTxEncrypting) {
+        /* An RF access between two AES blocks, so the RF processor does not go
+         * to sleep during the security step of a timed CSL IE frame: see
+         * otPortCslIeTxEncrypting in ot_radio.c. The value is not used. */
+        (void)otPlatAlarmMicroGetNow();
+    }
+#endif
     int ret = hosal_crypto_aes_operation(aes_dev) == 0 ? 0 : -1;
     if (ret != 0) {
         log_error("AES ECB operation failed: %d", ret);

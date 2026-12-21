@@ -50,7 +50,7 @@ sdk_add_private_include_directories(
     ${CMAKE_SOURCE_DIR}/components/network/thread/openthread/examples/config
 )
 
-if((${CONFIG_CHIP} STREQUAL "RF1301") OR (${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584HA4"))
+if((${CONFIG_CHIP} STREQUAL "RF1301") OR (${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584LC4") OR (${CONFIG_CHIP} STREQUAL "RT584HA4"))
 sdk_add_include_directories(
     ${CMAKE_SOURCE_DIR}/components/platform/hosal/hosal_rt584/Inc
 )
@@ -84,6 +84,12 @@ if(CONFIG_OT_RCP_EZMESH)
     sdk_library_add_sources(src/ot_uart.c)
 else()
     sdk_library_add_sources(src/ot_uart.c)
+endif()
+
+# "csltime": CSL and sleep diagnostics (src/ot_csl_diag.c). The switch and the
+# --wrap link options it needs are set in ../CMakeLists.txt.
+if(OT_PORT_CSL_DIAG)
+    sdk_library_add_sources(src/ot_csl_diag.c)
 endif()
 
 sdk_library_strict_includes()
