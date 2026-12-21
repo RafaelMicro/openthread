@@ -277,6 +277,13 @@ if(OT_PORT_RT584_24G)
         if(CONFIG_HOSAL_SOC_IDLE_SLEEP)
             sdk_add_link_options(-Wl,--wrap=vTaskStepTick)
         endif()
+        # when this CLI example may sleep and how the UART wakes it
+        # (ot_cli_sleep.c); one more state-changed handler, for the application
+        if(CONFIG_HOSAL_SOC_IDLE_SLEEP AND CONFIG_BUILD_COMPONENT_CLI)
+            set(OT_PORT_CLI_SLEEP 1)
+            add_compile_options(-DOT_PORT_CLI_SLEEP=1
+                                -DOPENTHREAD_CONFIG_MAX_STATECHANGE_HANDLERS=2)
+        endif()
         # "csltime" diagnostics, on here; cmake OT_PORT_CSL_DIAG=0 leaves them out
         if(NOT DEFINED OT_PORT_CSL_DIAG)
             set(OT_PORT_CSL_DIAG 1)

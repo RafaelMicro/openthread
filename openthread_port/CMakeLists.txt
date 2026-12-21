@@ -86,6 +86,11 @@ else()
     sdk_library_add_sources(src/ot_uart.c)
 endif()
 
+# sleep behaviour of the ot-cli-mtd-sleep project; the switch is set in ../CMakeLists.txt
+if(OT_PORT_CLI_SLEEP)
+    sdk_library_add_sources(src/ot_cli_sleep.c)
+endif()
+
 # "csltime": CSL and sleep diagnostics (src/ot_csl_diag.c). The switch and the
 # --wrap link options it needs are set in ../CMakeLists.txt.
 if(OT_PORT_CSL_DIAG)
