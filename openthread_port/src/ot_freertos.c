@@ -23,6 +23,9 @@ ot_system_event_t ot_system_event_var = OT_SYSTEM_EVENT_NONE;
 static SemaphoreHandle_t ot_extLock = NULL;
 static otInstance* ot_instance = NULL;
 static TaskHandle_t ot_taskHandle = NULL;
+#if defined(OT_PORT_CLI_SLEEP) && (OT_PORT_CLI_SLEEP == 1)
+static TaskHandle_t ot_starterTask = NULL; /* the task that called otrStart() */
+#endif
 
 static StaticQueue_t stackLock;
 
@@ -98,6 +101,9 @@ static void otrStackTask(void* aContext) {
                    rf_ot_cpc_init();
 #endif
     );
+#if defined(OT_PORT_CLI_SLEEP) && (OT_PORT_CLI_SLEEP == 1)
+    otPortCliSleepAttach(ot_instance, ot_starterTask);
+#endif
 
     while (true) {
 #ifdef CONFIG_HOSAL_SOC_IDLE_SLEEP
@@ -123,6 +129,10 @@ static void otrStackTask(void* aContext) {
 void otrStart(void) {
     ot_extLock = xSemaphoreCreateMutexStatic(&stackLock);
     configASSERT(ot_extLock != NULL);
+#if defined(OT_PORT_CLI_SLEEP) && (OT_PORT_CLI_SLEEP == 1)
+    ot_starterTask = xTaskGetCurrentTaskHandle();
+    otPortCliSleepStart();
+#endif
 
     OT_THREAD_SAFE(xTaskCreate(otrStackTask, "ot-thread",
                                CONFIG_OPENTHREAD_TASK_SIZE, ot_instance,

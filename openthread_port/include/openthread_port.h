@@ -139,6 +139,10 @@ void otrStart(void);
 *******************************************************************************/
 void otrInitUser(otInstance* instance);
 
+/* ot_cli_sleep.c, only with OT_PORT_CLI_SLEEP (the ot-cli-mtd-sleep project) */
+void otPortCliSleepStart(void);
+void otPortCliSleepAttach(otInstance* instance, void* starter);
+
 /****************************************************************************/ /**
  * @brief  Get current OpenThread instance.
  *
