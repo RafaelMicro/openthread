@@ -45,12 +45,14 @@ static uint32_t otAlarm_offset = 0xFFFFFFF;
 
 #define OT_US_PER_MS            1000
 #if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
-#if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
+#if defined(CONFIG_SOC_SERIES_RT58X)
     #define ALARM_MICRO_SEC_TO_TIMER_TICK(n)                                        \
         ((uint32_t)((((uint64_t)(n)) + 12ULL) / 25ULL))
-#elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+#elif defined(CONFIG_SOC_SERIES_RT584)
     #define ALARM_MICRO_SEC_TO_TIMER_TICK(n)                                        \
         ((uint32_t)((((uint64_t)(n) * 4ULL) + 62ULL) / 125ULL))
+#else
+#error "ot_alarm.c: no microsecond timer for this chip series"
 #endif
 #define ALRAM_SLEEP_WAKE_UP_COST_MS   (3ul)
 #endif
@@ -93,7 +95,7 @@ static void ot_alarmStayAwake(bool awake) {
 #define OT_PORT_SLOWTIMER_SELF_CAL 0
 #endif
 #if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1) && (OT_PORT_SLOWTIMER_SELF_CAL == 1) && \
-    (defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301))
+    defined(CONFIG_SOC_SERIES_RT584)
 #define SLOWCAL 1
 #define SLOWCAL_NOMINAL   31.25    /* us per tick at 32 kHz (the old 4/125) */
 #define SLOWCAL_LIMIT     0.01     /* accepted range: nominal +-1 % */
@@ -293,11 +295,11 @@ void ot_alarmInit(void) {
 #if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
     timer_config_mode_t cfg;
 
-    #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
+    #if defined(CONFIG_SOC_SERIES_RT58X)
     timern_t* TIMER = TIMER3;
     NVIC_DisableIRQ((IRQn_Type)(Timer3_IRQn));
     NVIC_SetPriority((IRQn_Type)(Timer3_IRQn), 2);
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+    #elif defined(CONFIG_SOC_SERIES_RT584)
     slowtimern_t* TIMER = SLOWTIMER1;
     NVIC_DisableIRQ((IRQn_Type)(SlowTimer1_IRQn));
     NVIC_SetPriority((IRQn_Type)(SlowTimer1_IRQn), 2);
@@ -313,10 +315,10 @@ void ot_alarmInit(void) {
     TIMER->control.bit.mode = TIMER_FREERUN_MODE;
     TIMER->control.bit.en = 0;
 
-    #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
+    #if defined(CONFIG_SOC_SERIES_RT58X)
     timer_callback_register(3, otPlatALarm_usTimerCallback);
     NVIC_EnableIRQ((IRQn_Type)Timer3_IRQn);
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+    #elif defined(CONFIG_SOC_SERIES_RT584)
     slowtimer_callback_register(1, otPlatALarm_usTimerCallback);
     NVIC_EnableIRQ((IRQn_Type)SlowTimer1_IRQn);
     #endif
@@ -565,9 +567,9 @@ void ot_alarmMicroDebug(uint32_t* target, uint8_t* arms, bool* last_awake) {
 void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0,
                              uint32_t aDt) {
     OT_UNUSED_VARIABLE(aInstance);
-    #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
+    #if defined(CONFIG_SOC_SERIES_RT58X)
     timern_t* TIMER = TIMER3;
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301)
+    #elif defined(CONFIG_SOC_SERIES_RT584)
     slowtimern_t* TIMER = SLOWTIMER1;
     #endif
     uint32_t Curr_us = otPlatTimeGet();
@@ -636,9 +638,9 @@ void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0,
 
 void otPlatAlarmMicroStop(otInstance* aInstance) {
     OT_UNUSED_VARIABLE(aInstance);
-    #if defined(CONFIG_RT581) || defined(CONFIG_RT582) || defined(CONFIG_RT583)
+    #if defined(CONFIG_SOC_SERIES_RT58X)
     timern_t* TIMER = TIMER3;
-    #elif defined(CONFIG_RT584H) || defined(CONFIG_RT584L) || defined(CONFIG_RT584LC4) || defined(CONFIG_RT584HA4) || defined(CONFIG_RF1301) 
+    #elif defined(CONFIG_SOC_SERIES_RT584)
     slowtimern_t* TIMER = SLOWTIMER1;
     #endif
     TIMER->control.bit.en = 0;

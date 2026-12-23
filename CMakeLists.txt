@@ -1,6 +1,9 @@
 message("\t+ thread")
 
 set(CMAKE_BUILD_TYPE Debug)
+# mbedTLS has its own -O0 for a Debug build. Give it the optimization level of
+# the configuration, or ot-cli-ftd does not fit in the App area of RF1301.
+add_compile_options(${CONFIG_COMPILE_OPTIMIZATION})
 set(OT_PLATFORM "external" CACHE STRING "")
 option(OT_BUILD_EXECUTABLES "" OFF)
 option(BUILD_TESTING "" OFF)
@@ -205,19 +208,18 @@ add_compile_options(
     #-DOPENTHREAD_CONFIG_COPROCESSOR_RPC_ENABLE=0
 )
 
-# RT584H / RT584HA4 / RT584L / RT584LC4 on 2.4 GHz share the CSL and sleep settings below
-# (measured on RT584L).
+# The RT584 series on 2.4 GHz, except RF1301, shares the CSL and sleep settings below.
+# They were measured on RT584L only.
 set(OT_PORT_RT584_24G FALSE)
-if(((${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584HA4") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584LC4"))
-   AND NOT CONFIG_OT_BAND_SUBG_915)
+if(CONFIG_SOC_SERIES_RT584 AND NOT CONFIG_SOC_RF1301 AND NOT CONFIG_OT_BAND_SUBG_915)
     set(OT_PORT_RT584_24G TRUE)
 endif()
 
-if((${CONFIG_CHIP} STREQUAL "RT581") OR (${CONFIG_CHIP} STREQUAL "RT582") OR (${CONFIG_CHIP} STREQUAL "RT583"))
+if(CONFIG_SOC_SERIES_RT58X)
     add_compile_options(
         -DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=320
     )
-elseif((${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584HA4") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584LC4") OR (${CONFIG_CHIP} STREQUAL "RF1301"))
+elseif(CONFIG_SOC_SERIES_RT584)
     # the first wake-up needs more than 1.2 ms to arm the window timer
     if(OT_PORT_RT584_24G)
         add_compile_options(-DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=3000)
@@ -242,7 +244,7 @@ if(OT_PORT_RT584_24G)
         -DOT_PORT_US_ALARM_EARLY_FIXED_US=1000
         -DOT_PORT_CSL_UNCERTAINTY=100
     )
-    if(CONFIG_BUILD_PROJECT STREQUAL "ot-cli-mtd-sleep")
+    if(CONFIG_OT_CSL_SLEEPY_CHILD)
         # sleeping child
         add_compile_options(
             # the MCU opens the CSL window (not the radio's own receive-at)
@@ -277,7 +279,7 @@ if(OT_PORT_RT584_24G)
         if(CONFIG_HOSAL_SOC_IDLE_SLEEP)
             sdk_add_link_options(-Wl,--wrap=vTaskStepTick)
         endif()
-        # when this CLI example may sleep and how the UART wakes it
+        # when a CLI application may sleep and how the UART wakes it
         # (ot_cli_sleep.c); one more state-changed handler, for the application
         if(CONFIG_HOSAL_SOC_IDLE_SLEEP AND CONFIG_BUILD_COMPONENT_CLI)
             set(OT_PORT_CLI_SLEEP 1)
@@ -342,7 +344,7 @@ if(CONFIG_OT_BAND_SUBG_915)
         -DOPENTHREAD_CONFIG_PLATFORM_RADIO_PROPRIETARY_CHANNEL_MAX=${CONFIG_OT_SUBG_CHANNEL_MAX}
         -DOPENTHREAD_CONFIG_PLATFORM_RADIO_PROPRIETARY_CHANNEL_MASK=${OT_SUBG_CHANNEL_MASK}
         -DOPENTHREAD_CONFIG_DEFAULT_CHANNEL=${CONFIG_OT_SUBG_CHANNEL_MIN}
-        # CSL timing is derived from the 2.4 GHz PHY constants (250 kbps); the 25 kbps
+        # CSL timing is derived from the 2.4 GHz PHY constants (250 kbps); the 100 kbps
         # Sub-G PHY does not match, so CSL is off in this band. -U first because the
         # FTD/MTD blocks above already define these with -D. The value is written
         # as 0x0, not 0: CMake drops a repeated identical option (the MTD block
