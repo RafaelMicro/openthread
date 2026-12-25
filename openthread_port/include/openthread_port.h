@@ -54,8 +54,8 @@ extern "C" {
 #define CONFIG_OPENTHREAD_TASK_SIZE 4096
 #endif
 
-#ifndef OT_TASK_PRORITY
-#define OT_TASK_PRORITY configMAX_PRIORITIES - 9
+#ifndef OT_TASK_PRIORITY
+#define OT_TASK_PRIORITY configMAX_PRIORITIES - 9
 #endif
 
 #ifndef OT_UART_RX_BUFFSIZE
@@ -92,10 +92,10 @@ typedef enum _ot_system_event {
 
     OT_SYSTEM_EVENT_RADIO_RX_NO_BUFF = 0x00002000,
     OT_SYSTEM_EVENT_RADIO_RX_DONE = 0x00004000,
-    OT_SYSTEM_EVENT_RADIO_RX_CRC_FIALED = 0x00008000,
+    OT_SYSTEM_EVENT_RADIO_RX_CRC_FAILED = 0x00008000,
     OT_SYSTEM_EVENT_RADIO_RX_ALL_MASK = OT_SYSTEM_EVENT_RADIO_RX_NO_BUFF
                                         | OT_SYSTEM_EVENT_RADIO_RX_DONE
-                                        | OT_SYSTEM_EVENT_RADIO_RX_CRC_FIALED,
+                                        | OT_SYSTEM_EVENT_RADIO_RX_CRC_FAILED,
     OT_SYSTEM_EVENT_RADIO_ALL_MASK = OT_SYSTEM_EVENT_RADIO_TX_ALL_MASK
                                      | OT_SYSTEM_EVENT_RADIO_RX_ALL_MASK,
 
@@ -171,7 +171,7 @@ void ot_uartTask(ot_system_event_t sevent);
  * @return None
  *
 *******************************************************************************/
-void ot_uartRecieved(uint8_t* rxbuf, uint32_t rxlen);
+void ot_uartReceived(uint8_t* rxbuf, uint32_t rxlen);
 void ot_uartSetFd(int fd);
 void ot_uartLog(const char* fmt, va_list argp);
 
@@ -272,7 +272,7 @@ uint64_t otPlatTimeGet(void);
 #define OT_CLI_UART_OUTPUT_UNLOCK()
 
 /****************************************************************************/ /**
- * @brief  Give semphore to OpenThread task
+ * @brief  Give semaphore to OpenThread task
  *
  * @param  None
  *
@@ -282,7 +282,7 @@ uint64_t otPlatTimeGet(void);
 void otSysEventSignalPending(void);
 
 /****************************************************************************/ /**
- * @brief  Lock OpenThread task to acquire ciritcal section access
+ * @brief  Lock OpenThread task to acquire critical section access
  *
  * @param  None
  *
@@ -292,7 +292,7 @@ void otSysEventSignalPending(void);
 void otrLock(void);
 
 /****************************************************************************/ /**
- * @brief  Unlock OpenThread task to release ciritcal section access
+ * @brief  Unlock OpenThread task to release critical section access
  *
  * @param  None
  *
@@ -358,7 +358,7 @@ void otrUnlock(void);
     OT_EXIT_CRITICAL()
 
 /****************************************************************************/ /**
- * @brief  An weak function explore to applicaton layer to execute some application code.
+ * @brief  An weak function explore to application layer to execute some application code.
  *          Note,
  *              1, this function is running in openthread main task, it is thread safed and
  *              it doesn't need OT_THREAD_SAFE/OT_THREAD_SAFE_RET protection.
