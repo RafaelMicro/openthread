@@ -205,99 +205,65 @@ add_compile_options(
     #-DOPENTHREAD_CONFIG_COPROCESSOR_RPC_ENABLE=0
 )
 
-# RT584H / RT584HA4 / RT584L / RT584LC4 on 2.4 GHz share the CSL and sleep settings below
-# (measured on RT584L).
+# CSL, SSED and SED tuning: the values are in
+# openthread_port/include/ot_sed_cfg.h, by chip family, so that every build
+# of this port (this CMake tree, Matter's GN) uses the same ones. The OpenThread
+# core reads that file as its platform config file, the port sources include it
+# first. This file only sets the switches it reads and what a header cannot set
+# (link options, which sources are built). Given directly rather than through
+# OpenThread's OT_PLATFORM_CONFIG cache variable, whose set(... CACHE) in
+# openthread/CMakeLists.txt would hide a value set here (policy CMP0126).
+add_compile_options(-DOPENTHREAD_PLATFORM_CORE_CONFIG_FILE="ot_sed_cfg.h")
+
+# RT584H / RT584HA4 / RT584L / RT584LC4 on 2.4 GHz: the only family with
+# measured sleep values so far (on RT584L)
 set(OT_PORT_RT584_24G FALSE)
 if(((${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584HA4") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584LC4"))
    AND NOT CONFIG_OT_BAND_SUBG_915)
     set(OT_PORT_RT584_24G TRUE)
 endif()
 
-if((${CONFIG_CHIP} STREQUAL "RT581") OR (${CONFIG_CHIP} STREQUAL "RT582") OR (${CONFIG_CHIP} STREQUAL "RT583"))
-    add_compile_options(
-        -DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=320
-    )
-elseif((${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584HA4") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584LC4") OR (${CONFIG_CHIP} STREQUAL "RF1301"))
-    # the first wake-up needs more than 1.2 ms to arm the window timer
-    if(OT_PORT_RT584_24G)
-        add_compile_options(-DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=3000)
-    else()
-        add_compile_options(-DOPENTHREAD_CONFIG_CSL_RECEIVE_TIME_AHEAD=1200)
+# Switches read by ot_sed_cfg.h:
+#   OT_PORT_SLEEPY_CHILD  this build is a child that sleeps (ot-cli-mtd-sleep)
+#   OT_PORT_SSED_TUNING   the SSED (CSL receiver) group, default 1
+#   OT_PORT_SED_TUNING    the SED (data poll) group, default 1
+# cmake -DOT_PORT_SSED_TUNING=0 / -DOT_PORT_SED_TUNING=0 leaves that group out
+# (the port then uses its built-in defaults).
+set(OT_PORT_SLEEPY_CHILD FALSE)
+if(CONFIG_BUILD_PROJECT STREQUAL "ot-cli-mtd-sleep")
+    set(OT_PORT_SLEEPY_CHILD TRUE)
+    if(NOT DEFINED OT_PORT_SSED_TUNING)
+        set(OT_PORT_SSED_TUNING 1)
+    endif()
+    if(NOT DEFINED OT_PORT_SED_TUNING)
+        set(OT_PORT_SED_TUNING 1)
+    endif()
+    add_compile_options(-DOT_PORT_SLEEPY_CHILD=1
+                        -DOT_PORT_SSED_TUNING=${OT_PORT_SSED_TUNING}
+                        -DOT_PORT_SED_TUNING=${OT_PORT_SED_TUNING})
+
+    # csltrack (SSED) and msalarm (SED) need the length of every sleep. Only
+    # RT584 turns them on so far: elsewhere the port has no
+    # __wrap_vTaskStepTick and the link would fail.
+    if(OT_PORT_RT584_24G AND CONFIG_HOSAL_SOC_IDLE_SLEEP
+       AND (OT_PORT_SSED_TUNING OR OT_PORT_SED_TUNING))
+        sdk_add_link_options(-Wl,--wrap=vTaskStepTick)
+    endif()
+
+    # when this CLI example may sleep and how the UART wakes it
+    # (ot_cli_sleep.c); one more state-changed handler, for the application.
+    # RT582 / RT583 too: their HOSAL has the same calls.
+    if(CONFIG_HOSAL_SOC_IDLE_SLEEP AND CONFIG_BUILD_COMPONENT_CLI)
+        set(OT_PORT_CLI_SLEEP 1)
+        add_compile_options(-DOT_PORT_CLI_SLEEP=1
+                            -DOPENTHREAD_CONFIG_MAX_STATECHANGE_HANDLERS=2)
     endif()
 endif()
 
-# CSL timing (us), all builds
-if(OT_PORT_RT584_24G)
-    add_compile_options(
-        # child: CSL phase to on air, plus a part per byte
-        -DOT_PORT_CSL_PHASE_LATENCY_US=1750
-        -DOT_PORT_CSL_PHASE_PER_BYTE_US=7
-        -DOT_PORT_CSL_MAX_FRAME_RETRIES=3
-        # parent: transmit call to on air, plus a part per byte
-        -DOPENTHREAD_CONFIG_CSL_TRANSMIT_TIME_AHEAD=4000
-        -DOPENTHREAD_CONFIG_MAC_CSL_REQUEST_AHEAD_US=7000
-        -DOT_PORT_CSL_TX_LEAD_BASE_US=2210
-        -DOT_PORT_CSL_TX_LEAD_PER_BYTE_US=6
-        -DOT_PORT_CSL_TX_MAX_CSMA_BACKOFFS=1
-        -DOT_PORT_US_ALARM_EARLY_FIXED_US=1000
-        -DOT_PORT_CSL_UNCERTAINTY=100
-    )
-    if(CONFIG_BUILD_PROJECT STREQUAL "ot-cli-mtd-sleep")
-        # sleeping child
-        add_compile_options(
-            # the MCU opens the CSL window (not the radio's own receive-at)
-            -DOT_PORT_RECEIVE_TIMING=0
-            # window: opens this long before the sample time, closes at it
-            -DOPENTHREAD_CONFIG_MIN_RECEIVE_ON_AHEAD=3200
-            -DOPENTHREAD_CONFIG_MIN_RECEIVE_ON_AFTER=0
-            # ppm, covers the drift of the sleep clock
-            -DOT_PORT_CSL_ACCURACY=250
-            # retry in software, so each retry carries a fresh CSL phase
-            -DOT_PORT_CSL_SW_RETX=1
-            # send the frames with a CSL IE at a chosen time: lead = send to
-            # on air, margin = room for the work before it
-            -DOT_PORT_CSL_IE_TIMED_TX=1
-            -DOT_PORT_CSL_IE_TX_OFFSET_US=0
-            -DOT_PORT_CSL_IE_TX_LEAD_US=520
-            -DOT_PORT_CSL_IE_TX_MARGIN_US=3000
-            # microsecond alarm: stay awake when due soon, wake early for the
-            # slow RC timer, and measure that timer's real rate
-            -DOT_PORT_US_ALARM_STAY_AWAKE_US=8000
-            -DOT_PORT_US_ALARM_AWAKE_LATE_US=350
-            -DOT_PORT_US_ALARM_EARLY_PERMILLE=5
-            -DOT_PORT_SLOWTIMER_SELF_CAL=1
-            # radio clock: fixed correction (ppb), and one learnt from the
-            # frames received in CSL windows ("csltrack")
-            -DOT_PORT_RTC_PPB=0
-            -DOT_PORT_CSL_CLOCK_TRACK=1
-            # millisecond alarm: make up for the ticks lost asleep ("msalarm")
-            -DOT_PORT_MS_ALARM_SLEEP_COMP=1
-        )
-        # the two corrections above need the length of every sleep
-        if(CONFIG_HOSAL_SOC_IDLE_SLEEP)
-            sdk_add_link_options(-Wl,--wrap=vTaskStepTick)
-        endif()
-        # when this CLI example may sleep and how the UART wakes it
-        # (ot_cli_sleep.c); one more state-changed handler, for the application
-        if(CONFIG_HOSAL_SOC_IDLE_SLEEP AND CONFIG_BUILD_COMPONENT_CLI)
-            set(OT_PORT_CLI_SLEEP 1)
-            add_compile_options(-DOT_PORT_CLI_SLEEP=1
-                                -DOPENTHREAD_CONFIG_MAX_STATECHANGE_HANDLERS=2)
-        endif()
-        # "csltime" diagnostics, on here; cmake OT_PORT_CSL_DIAG=0 leaves them out
-        if(NOT DEFINED OT_PORT_CSL_DIAG)
-            set(OT_PORT_CSL_DIAG 1)
-        endif()
-    else()
-        add_compile_options(-DOPENTHREAD_CONFIG_MIN_RECEIVE_ON_AHEAD=2600
-                            -DOPENTHREAD_CONFIG_MIN_RECEIVE_ON_AFTER=0
-                            -DOT_PORT_CSL_ACCURACY=50
-                            -DOT_PORT_US_ALARM_EARLY_PERMILLE=5)
-    endif()
-endif()
-
-# "csltime" diagnostics (ot_csl_diag.c). Not for a product: it watches these
-# calls through --wrap, SDK functions outside this port included.
+# "csltime" diagnostics (ot_csl_diag.c), off by default; for the test tool
+# configure with -DOT_PORT_CSL_DIAG=1 (RT584 only: it reads the RT584 RCO32K
+# calibration registers). Not for a product: it watches these calls through
+# --wrap, SDK functions outside this port included.
 if(OT_PORT_CSL_DIAG)
     add_compile_options(-DOT_PORT_CSL_DIAG=1)
     foreach(fn Receive ReceiveAt Sleep Transmit TxDone ReceiveDone UpdateCslSampleTime)
@@ -310,7 +276,9 @@ if(OT_PORT_CSL_DIAG)
                          -Wl,--wrap=hosal_crypto_aes_operation)
     if(CONFIG_HOSAL_SOC_IDLE_SLEEP)
         sdk_add_link_options(-Wl,--wrap=vPortSuppressTicksAndSleep
-                             -Wl,--wrap=lpm_enter_low_power_mode)
+                             -Wl,--wrap=lpm_enter_low_power_mode
+                             -Wl,--wrap=lpm_low_power_mask
+                             -Wl,--wrap=lpm_low_power_unmask)
     endif()
 endif()
 

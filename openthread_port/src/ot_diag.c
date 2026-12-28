@@ -9,6 +9,12 @@
  * 
  */
 
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <openthread/platform/diag.h>
+#include <openthread/platform/radio.h>
+
 #if OPENTHREAD_CONFIG_DIAG_ENABLE
 
 /**

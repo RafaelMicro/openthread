@@ -10,6 +10,7 @@
  */
 
 // #include "openthread-system.h"
+#include "ot_sed_cfg.h" /* first: the SSED / SED values, see that file */
 #include <assert.h>
 #include "openthread-core-config.h"
 #include <openthread/config.h>
@@ -22,6 +23,7 @@
 #include <openthread_port.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 // #include "common/logging.hpp"
 
 #include "code_utils.h"
@@ -64,6 +66,22 @@ static uint32_t otAlarm_offset = 0xFFFFFFF;
 #define OT_PORT_US_ALARM_EARLY_FIXED_US 0
 #endif
 #define OT_PORT_US_ALARM_EARLY_MIN_US 2000
+
+/* One wake-up instead of two (for receive-at, where the radio opens the CSL
+ * window by itself and the MCU only has to be up a little before the time):
+ * once the RC timer is calibrated, wake early by the measured wake error only
+ * (ppm of the wait + a fixed part, see "wake error" in csltime) and wait the
+ * rest awake, instead of an early wake-up, a re-arm and a second sleep.
+ * Before the calibration is in use, the early margins above still apply. */
+#ifndef OT_PORT_US_ALARM_ONE_WAKE
+#define OT_PORT_US_ALARM_ONE_WAKE 0
+#endif
+#ifndef OT_PORT_US_ALARM_ONE_WAKE_PPM
+#define OT_PORT_US_ALARM_ONE_WAKE_PPM 600
+#endif
+#ifndef OT_PORT_US_ALARM_ONE_WAKE_FIXED_US
+#define OT_PORT_US_ALARM_ONE_WAKE_FIXED_US 2000
+#endif
 
 /* A microsecond alarm due within this many us keeps the MCU awake: sleeping
  * through a short wait costs more than staying awake. 0 = off. */
@@ -110,6 +128,19 @@ static uint32_t s_arm_rtc, s_arm_ticks;
 static bool     s_arm_valid;
 static volatile bool s_cal_fired;
 
+/* Wake-up error for "csltime": radio time when the alarm was handled minus
+ * the time asked for (after the early margins), for waits spent asleep once
+ * the calibration is in use. + = later than asked. [0] under SLOWCAL_MIN_US,
+ * [1] from it up (those also in ppm of the wait). */
+typedef struct {
+    uint32_t n, late;
+    int32_t  min_us, max_us, min_ppm, max_ppm;
+    int64_t  sum_us;
+} wake_err_t;
+static wake_err_t s_werr[2];
+static uint32_t   s_arm_req_us;
+static bool       s_arm_sleeps;
+
 /* sleeps: the alarm goes through idle sleep; only then is the fixed delay L
  * (it holds the wake-up) taken off. */
 static uint32_t slowcal_ticks(uint32_t us, bool sleeps) {
@@ -130,6 +161,19 @@ static void slowcal_sample(void) {
 
     double x = (double)s_arm_ticks;
     double y = (double)(uint32_t)(otPlatTimeGet() - s_arm_rtc);
+    if (s_arm_sleeps && s_cal_n >= SLOWCAL_APPLY_N) {
+        int32_t     err  = (int32_t)(y - (double)s_arm_req_us);
+        bool        lng  = y >= SLOWCAL_MIN_US;
+        wake_err_t *w    = &s_werr[lng ? 1 : 0];
+        int32_t     ppm  = lng ? (int32_t)((double)err * 1e6 / y) : 0;
+        if (w->n == 0 || err < w->min_us) w->min_us = err;
+        if (w->n == 0 || err > w->max_us) w->max_us = err;
+        if (w->n == 0 || ppm < w->min_ppm) w->min_ppm = ppm;
+        if (w->n == 0 || ppm > w->max_ppm) w->max_ppm = ppm;
+        w->sum_us += err;
+        w->late += err > 0;
+        w->n++;
+    }
     if (x * SLOWCAL_NOMINAL < SLOWCAL_MIN_US) {
         return;
     }
@@ -163,6 +207,22 @@ void ot_alarmSlowTimerCal(uint32_t* hz_x10, uint32_t* fixed_us, uint32_t* sample
     *fixed_us = (uint32_t)(s_cal_fixed + 0.5);
     *samples = s_cal_n;
 }
+
+/* for "csltime": wake-up error, idx 0 = short waits, 1 = long; clear = 1 resets */
+void ot_alarmWakeErr(int idx, int clear, uint32_t* n, uint32_t* late, int32_t* min_us,
+                     int32_t* avg_us, int32_t* max_us, int32_t* min_ppm, int32_t* max_ppm) {
+    wake_err_t* w = &s_werr[idx ? 1 : 0];
+    *n = w->n;
+    *late = w->late;
+    *min_us = w->min_us;
+    *max_us = w->max_us;
+    *avg_us = w->n ? (int32_t)(w->sum_us / (int64_t)w->n) : 0;
+    *min_ppm = w->min_ppm;
+    *max_ppm = w->max_ppm;
+    if (clear) {
+        memset(w, 0, sizeof(*w));
+    }
+}
 #endif
 
 /*
@@ -179,9 +239,19 @@ void ot_alarmSlowTimerCal(uint32_t* hz_x10, uint32_t* fixed_us, uint32_t* sample
 #ifndef OT_PORT_MS_ALARM_SLEEP_COMP
 #define OT_PORT_MS_ALARM_SLEEP_COMP 0
 #endif
-#if (OT_PORT_MS_ALARM_SLEEP_COMP == 1) && (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1) && \
-    defined(OT_PORT_CSL_CLOCK_TRACK) && (OT_PORT_CSL_CLOCK_TRACK == 1) && \
+#ifndef OT_PORT_CSL_CLOCK_TRACK
+#define OT_PORT_CSL_CLOCK_TRACK 0
+#endif
+/* The length of every sleep is noted (vTaskStepTick hook, below) when csltrack
+ * (SSED) or msalarm (SED) is built in, and only with idle sleep. */
+#if ((OT_PORT_CSL_CLOCK_TRACK == 1) || (OT_PORT_MS_ALARM_SLEEP_COMP == 1)) && \
     (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1)
+#define OT_PORT_SLEEP_NOTE 1
+#else
+#define OT_PORT_SLEEP_NOTE 0
+#endif
+#if (OT_PORT_MS_ALARM_SLEEP_COMP == 1) && (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1) && \
+    (OT_PORT_SLEEP_NOTE == 1)
 #define MSCOMP 1
 #define MSCOMP_MIN_MS      50U     /* shorter alarms are armed as before */
 #define MSCOMP_AIM_US      500     /* where the alarm should land, after its time */
@@ -268,9 +338,85 @@ static void mscomp_sample(void) {
 }
 #endif
 
+/*
+ * Precise millisecond alarm (SED poll interval), 2026-12-25.
+ *
+ * The millisecond alarm is a FreeRTOS timer: it ends on a 1 ms tick, so a
+ * data poll went out on time or one whole tick late (about 30 % of them).
+ * With this on, the timer is armed MSP_EARLY_US before the alarm is due, and
+ * when its event is handled the OT task waits the rest on the CPU cycle
+ * counter, timed by the radio clock, so the alarm fires within a few tens of
+ * microseconds. Costs up to MSP_EARLY_US (+ a tick) awake per alarm.
+ * SED only: not used while CSL is on (SSED), where the wait could delay the
+ * booking of a CSL window.
+ */
+#ifndef OT_PORT_MS_ALARM_PRECISE
+#define OT_PORT_MS_ALARM_PRECISE 0
+#endif
+#if (OT_PORT_MS_ALARM_PRECISE == 1) && (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
+#define MSP 1
+#ifndef OT_PORT_MS_ALARM_PRECISE_EARLY_US
+#define OT_PORT_MS_ALARM_PRECISE_EARLY_US 2000
+#endif
+#define MSP_EARLY_US    OT_PORT_MS_ALARM_PRECISE_EARLY_US
+#define MSP_MAX_WAIT_US (MSP_EARLY_US + 3000) /* longer: OpenThread arms it again */
+
+static uint64_t s_msp_due_us;               /* when the armed alarm is due */
+static volatile uint32_t s_msp_seq, s_msp_fired_seq;
+static bool     s_msp_valid;
+static bool     s_msp_on = true;            /* "msalarm precise on|off" */
+static uint32_t s_msp_waits, s_msp_late, s_msp_far;
+static uint32_t s_msp_wait_max_us;
+static int32_t  s_msp_late_max_us;
+
+static void msp_wait_us(uint32_t us) {
+#if defined(DCB)
+    DCB->DEMCR |= DCB_DEMCR_TRCENA_Msk;
+#else
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+#endif
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk; /* stops in low power: start again */
+    uint32_t mhz = SystemCoreClock / 1000000UL;
+    uint32_t c0 = DWT->CYCCNT;
+    uint32_t cycles = us * (mhz ? mhz : 1);
+
+    while ((uint32_t)(DWT->CYCCNT - c0) < cycles) {
+    }
+}
+
+/* in the OT task, before the alarm is handed to OpenThread: wait until due */
+static void msp_wait_due(void) {
+    if (!s_msp_valid || s_msp_fired_seq != s_msp_seq) {
+        return;
+    }
+    s_msp_valid = false;
+    int64_t left = (int64_t)(s_msp_due_us - otPlatTimeGet());
+
+    if (left <= 0) {
+        s_msp_late++;
+        if ((int32_t)-left > s_msp_late_max_us) {
+            s_msp_late_max_us = (int32_t)-left;
+        }
+        return;
+    }
+    if (left > MSP_MAX_WAIT_US) {
+        s_msp_far++; /* much too early: OpenThread arms it again */
+        return;
+    }
+    msp_wait_us((uint32_t)left);
+    s_msp_waits++;
+    if ((uint32_t)left > s_msp_wait_max_us) {
+        s_msp_wait_max_us = (uint32_t)left;
+    }
+}
+#endif
+
 static void otPlatALarm_msTimerCallback(TimerHandle_t xTimer) {
 #ifdef MSCOMP
     s_ms_fired_seq = s_ms_arm_seq;
+#endif
+#ifdef MSP
+    s_msp_fired_seq = s_msp_seq;
 #endif
     OT_NOTIFY(OT_SYSTEM_EVENT_ALARM_MS_EXPIRED);
 }
@@ -331,6 +477,9 @@ void ot_alarmTask(ot_system_event_t sevent) {
 #ifdef MSCOMP
         mscomp_sample();
 #endif
+#ifdef MSP
+        msp_wait_due();
+#endif
         otPlatAlarmMilliFired(otrGetInstance());
     }
 #if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
@@ -364,6 +513,39 @@ void otPlatAlarmMilliStartAt(otInstance* aInstance, uint32_t aT0,
     {
         uint32_t remaining = fireTime - now;  
         uint32_t ticks = pdMS_TO_TICKS(remaining);
+#ifdef MSP
+        /* exact due time on the radio clock; the timer is armed MSP_EARLY_US
+         * before it, and msp_wait_due() waits the rest */
+        uint32_t msp_early_us = 0;
+        bool msp_csl = false;
+
+#if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE
+        /* SED only: with CSL on (SSED) the wait could hold up the booking of
+         * a CSL window, and the CSL windows do not use this alarm */
+        msp_csl = aInstance != NULL && otLinkGetCslPeriod(aInstance) != 0;
+#endif
+        s_msp_valid = false;
+        s_msp_seq++;
+        if (s_msp_on && !msp_csl && remaining < 0x400000UL) {
+            uint64_t now_us = otPlatTimeGet();
+            uint32_t now_ms = (uint32_t)(now_us / OT_US_PER_MS);
+            uint32_t left_ms = fireTime - now_ms;
+
+            if (left_ms <= remaining + 1U) {
+                uint32_t left_us = left_ms * OT_US_PER_MS - (uint32_t)(now_us % OT_US_PER_MS);
+
+                if (left_us > MSP_EARLY_US + OT_US_PER_MS) {
+                    msp_early_us = MSP_EARLY_US;
+                    ticks = pdMS_TO_TICKS((left_us - MSP_EARLY_US) / OT_US_PER_MS);
+                    if (ticks == 0) {
+                        ticks = 1;
+                    }
+                }
+                s_msp_due_us = now_us + left_us;
+                s_msp_valid = true;
+            }
+        }
+#endif
 #ifdef MSCOMP
         s_ms_arm_valid = false;
         s_ms_arm_seq++;
@@ -376,6 +558,9 @@ void otPlatAlarmMilliStartAt(otInstance* aInstance, uint32_t aT0,
             if (left_ms >= MSCOMP_MIN_MS && left_ms <= remaining) {
                 uint32_t due_us = left_ms * OT_US_PER_MS - (uint32_t)(now_us % OT_US_PER_MS);
 
+#ifdef MSP
+                due_us -= msp_early_us; /* land early; msp_wait_due() does the rest */
+#endif
                 ticks = pdMS_TO_TICKS(mscomp_ticks(due_us));
                 s_ms_arm_us = now_us;
                 s_ms_due_us = now_us + due_us;
@@ -397,6 +582,9 @@ void otPlatAlarmMilliStartAt(otInstance* aInstance, uint32_t aT0,
 void otPlatAlarmMilliStop(otInstance* aInstance) {
 #ifdef MSCOMP
     s_ms_arm_valid = false; /* cancelled: not a sample */
+#endif
+#ifdef MSP
+    s_msp_valid = false;
 #endif
     if (otAlarm_timerHandle && xTimerIsTimerActive(otAlarm_timerHandle) == pdTRUE) {
         xTimerStop(otAlarm_timerHandle, 0);
@@ -473,7 +661,13 @@ int32_t otPortRtcPpbGet(void) {
  *
  * Called with interrupts off right after the wake-up, before any time is read,
  * so corrected time never steps back. */
-static volatile int32_t  sRtcSleepPpb;
+/* Starting sleep rate (ppb, + = the radio clock runs fast while asleep).
+ * csltrack (SSED) learns it from CSL frames; SED has nothing to learn from,
+ * so it keeps this value (CMakeLists.txt, per chip family). */
+#ifndef OT_PORT_RTC_SLEEP_PPB
+#define OT_PORT_RTC_SLEEP_PPB 0
+#endif
+static volatile int32_t  sRtcSleepPpb = OT_PORT_RTC_SLEEP_PPB;
 static volatile uint32_t sRtcSleepUs;
 static volatile uint32_t sRtcSleepN; /* sleeps noted so far */
 
@@ -507,8 +701,7 @@ void otPortRtcSleepNote(uint32_t us) {
 }
 
 /* only with idle sleep: FreeRTOS has no vTaskStepTick otherwise */
-#if defined(OT_PORT_CSL_CLOCK_TRACK) && (OT_PORT_CSL_CLOCK_TRACK == 1) && \
-    (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1)
+#if (OT_PORT_SLEEP_NOTE == 1)
 /* The tickless idle steps the tick count by the time it slept: the one place
  * that knows the sleep's length. Hooked with --wrap (CMakeLists.txt). */
 void __real_vTaskStepTick(TickType_t xTicksToJump);
@@ -600,23 +793,37 @@ void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0,
             remaining -= OT_PORT_US_ALARM_AWAKE_LATE_US;
         }
 #endif
-#if (OT_PORT_US_ALARM_EARLY_PERMILLE > 0)
-        if (remaining > OT_PORT_US_ALARM_EARLY_MIN_US) {
-            remaining -= remaining / 1000 * OT_PORT_US_ALARM_EARLY_PERMILLE +
-                         OT_PORT_US_ALARM_EARLY_FIXED_US;
+        bool oneWake = false;
+#if (OT_PORT_US_ALARM_ONE_WAKE == 1) && defined(SLOWCAL)
+        /* the calibration already takes the wake-up delay off (slowcal_ticks) */
+        if (!stayAwake && s_cal_n >= SLOWCAL_APPLY_N) {
+            uint32_t early = (uint32_t)(((uint64_t)remaining * OT_PORT_US_ALARM_ONE_WAKE_PPM) / 1000000ULL) +
+                             OT_PORT_US_ALARM_ONE_WAKE_FIXED_US;
+            remaining = remaining > early ? remaining - early : 1;
+            oneWake = true;
         }
+#endif
+        if (!oneWake) {
+#if (OT_PORT_US_ALARM_EARLY_PERMILLE > 0)
+            if (remaining > OT_PORT_US_ALARM_EARLY_MIN_US) {
+                remaining -= remaining / 1000 * OT_PORT_US_ALARM_EARLY_PERMILLE +
+                             OT_PORT_US_ALARM_EARLY_FIXED_US;
+            }
 #endif
 #if (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1)
-        /* staying awake: no wake-up time to allow for */
-        if (!stayAwake &&
-            remaining > (ALRAM_SLEEP_WAKE_UP_COST_MS * OT_US_PER_MS)) {
-            remaining -= (ALRAM_SLEEP_WAKE_UP_COST_MS * OT_US_PER_MS);
-        }
+            /* staying awake: no wake-up time to allow for */
+            if (!stayAwake &&
+                remaining > (ALRAM_SLEEP_WAKE_UP_COST_MS * OT_US_PER_MS)) {
+                remaining -= (ALRAM_SLEEP_WAKE_UP_COST_MS * OT_US_PER_MS);
+            }
 #endif
+        }
         ot_alarmStayAwake(stayAwake);
         {
 #ifdef SLOWCAL
             s_arm_ticks = slowcal_ticks(remaining, !stayAwake);
+            s_arm_req_us = remaining;
+            s_arm_sleeps = !stayAwake;
             s_arm_rtc = Curr_us;
             s_arm_valid = true;
             s_cal_fired = false;
@@ -689,18 +896,34 @@ static int cli_cmd_msalarm(int argc, char** argv, cb_shell_out_t log_out, void* 
         s_ms_fixed_us = s_ms_rate_ppm = 0;
         s_ms_samples = s_ms_early = 0;
         s_ms_last_err = 0;
+#ifdef MSP
+        s_msp_waits = s_msp_late = s_msp_far = 0;
+        s_msp_wait_max_us = 0;
+        s_msp_late_max_us = 0;
+#endif
     }
+#ifdef MSP
+    if (argc > 2 && strcmp(argv[1], "precise") == 0) {
+        s_msp_on = strcmp(argv[2], "on") == 0;
+    }
+#endif
     /* the shell passes at most 3 arguments through */
     log_out("ms alarm: %s, rate %ld ppm, fixed %ld us", s_ms_on ? "on" : "off",
             (long)s_ms_rate_ppm, (long)s_ms_fixed_us);
     log_out(", samples %lu, last %ld us, early %lu\r\n", (unsigned long)s_ms_samples,
             (long)s_ms_last_err, (unsigned long)s_ms_early);
+#ifdef MSP
+    log_out("precise: %s, waited %lu (max %lu us)", s_msp_on ? "on" : "off",
+            (unsigned long)s_msp_waits, (unsigned long)s_msp_wait_max_us);
+    log_out(", late %lu (max %ld us), too early %lu\r\n", (unsigned long)s_msp_late,
+            (long)s_msp_late_max_us, (unsigned long)s_msp_far);
+#endif
     return 0;
 }
 
 const sh_cmd_t g_cli_cmd_msalarm STATIC_CLI_CMD_ATTRIBUTE = {
     .pCmd_name    = "msalarm",
-    .pDescription = "millisecond alarm sleep correction (msalarm [on|off|clear])",
+    .pDescription = "millisecond alarm sleep correction (msalarm [on|off|clear|precise on|off])",
     .cmd_exec     = cli_cmd_msalarm,
 };
 #endif

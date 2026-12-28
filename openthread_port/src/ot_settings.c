@@ -21,6 +21,20 @@ static int otPlatSettingsFindSlot(const uint32_t *bitmapArray, int aIndex)
     return -1;
 }
 
+/* Delete the value record of every slot set in bitmapArray except keep (-1: all),
+ * so a Set or a Delete of the whole key leaves no orphan records in flash. */
+static void otPlatSettingsDelSlots(uint16_t aKey, const uint32_t *bitmapArray, int keep)
+{
+    char key[OT_MAX_KEY_LEN];
+
+    for (int slot = 0; slot < OT_MAX_ENTRY_NUM; slot++) {
+        if ((bitmapArray[slot >> 5] & (1u << (slot & 0x1f))) && slot != keep) {
+            sprintf(key, "ot-%x-%x", aKey, slot);
+            efd_del_env(key);
+        }
+    }
+}
+
 void otPlatSettingsInit(otInstance *aInstance, const uint16_t *aSensitiveKeys, uint16_t aSensitiveKeysLength)
 {
 }
@@ -84,7 +98,7 @@ otError otPlatSettingsGet(otInstance *aInstance, uint16_t aKey, int aIndex, uint
     return ret;
 }
 
-static bool otPlatSettingsSet_raw(otInstance *aInstance, uint16_t aKey, const uint8_t *aValue, uint16_t aValueLength, 
+static otError otPlatSettingsSet_raw(otInstance *aInstance, uint16_t aKey, const uint8_t *aValue, uint16_t aValueLength, 
     int index, char * key, uint32_t * bitmapArray) 
 {
     EfErrCode   ret;
@@ -112,6 +126,16 @@ otError otPlatSettingsSet(otInstance *aInstance, uint16_t aKey, const uint8_t *a
 {
     char            key[OT_MAX_KEY_LEN];
     uint32_t        bitmapArray[OT_MAX_ENTRY_BITMAP];
+    size_t          len = 0;
+
+    /* Set replaces every value of the key: drop the old slots other than 0 */
+    efd_port_env_lock();
+    sprintf(key, "ot-bm-%x", aKey);
+    efd_get_env_blob(key, bitmapArray, OT_MAX_ENTRY_BITMAP * 4, (size_t *)&len);
+    if (len == OT_MAX_ENTRY_BITMAP * 4) {
+        otPlatSettingsDelSlots(aKey, bitmapArray, 0);
+    }
+    efd_port_env_unlock();
 
     memset(bitmapArray, 0, OT_MAX_ENTRY_BITMAP * 4);
     return otPlatSettingsSet_raw(aInstance, aKey, aValue, aValueLength, 0, key, bitmapArray);
@@ -171,6 +195,11 @@ otError otPlatSettingsDelete(otInstance *aInstance, uint16_t aKey, int aIndex)
     do {
 
         if (aIndex < 0) {
+            efd_get_env_blob(key, bitmapArray, OT_MAX_ENTRY_BITMAP * 4, (size_t *)&len);
+            if (len == OT_MAX_ENTRY_BITMAP * 4) {
+                otPlatSettingsDelSlots(aKey, bitmapArray, -1);
+            }
+            sprintf(key, "ot-bm-%x", aKey);
             efd_del_env(key);
             break;
         }

@@ -36,6 +36,7 @@
 #define OPENTHREAD_PORT_H
 
 #if OT_FREERTOS_ENABLE
+#include "ot_sed_cfg.h"
 #include <FreeRTOS.h>
 #include <portmacro.h>
 #include <task.h>

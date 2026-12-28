@@ -1,4 +1,5 @@
 
+#include "ot_sed_cfg.h" /* first: the SSED / SED values, see that file */
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -138,3 +139,18 @@ void otrStart(void) {
                                CONFIG_OPENTHREAD_TASK_SIZE, ot_instance,
                                E_TASK_PRIORITY_OPENTHREAD, &ot_taskHandle);)
 }
+
+#if defined(CONFIG_HOSAL_SOC_IDLE_SLEEP) && (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1)
+#include "hosal_lpm.h"
+
+/* Sleep is blocked (radio on, stay-awake): wait for an interrupt instead of
+ * spinning the CPU. When sleep is allowed, return so tickless idle runs. */
+void vApplicationIdleHook(void) {
+    uint32_t mask = HOSAL_LOW_POWER_NO_MASK;
+
+    hosal_get_lpm_ioctrl(HOSAL_LPM_GET_MASK, &mask);
+    if (mask != HOSAL_LOW_POWER_NO_MASK) {
+        __WFI();
+    }
+}
+#endif

@@ -9,6 +9,7 @@
  * after the last UART input. A sleeping MCU only wakes on a UART Break: send
  * one, then press Enter, before typing a command.
  */
+#include "ot_sed_cfg.h" /* first: the SSED / SED values, see that file */
 #include <stdbool.h>
 #include <stdint.h>
 

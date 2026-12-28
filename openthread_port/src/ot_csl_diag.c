@@ -1,13 +1,13 @@
 /*
  * CSL and sleep diagnostics, CLI command "csltime": receive window and
- * transmit timing, RF command status, sleep statistics, and GPIO markers for
- * a current trace.
+ * transmit timing, RF command status and sleep statistics.
  *
  * Built only with OT_PORT_CSL_DIAG (components/network/thread/CMakeLists.txt).
  * Not for a product: the calls it watches are intercepted with the linker's
  * --wrap, SDK functions outside this port included. All times are
  * microseconds of the radio clock (otPlatTimeGet).
  */
+#include "ot_sed_cfg.h" /* first: the SSED / SED values, see that file */
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +22,6 @@
 #include "hosal_lpm.h"
 #endif
 #include "mcu.h"
-#include "gpio.h"
 #include "hosal_rf.h"
 #include "lmac15p4.h"
 #include "hosal_crypto_aes.h"
@@ -137,42 +136,6 @@ int __wrap_hosal_crypto_aes_operation(hosal_aes_dev_t* dev) {
 
 #define CSL_TIME_RECORDS 32
 
-/* GPIO markers for the PPK2 logic port (EVB header, wired to PPK2 D0..D3):
- *   GPIO5 (D0)  MCU run: high while the MCU is out of low power
- *   GPIO6 (D1)  RX: high while the radio listens
- *   GPIO7 (D2)  TX: high from transmit called to its tx-done
- *   GPIO8 (D3)  toggles on every received frame */
-#define MARK_AWAKE 5
-#define MARK_RXON  6
-#define MARK_TX    7
-#define MARK_RX    8
-
-static bool s_listening;
-
-static bool s_mark_ready;
-
-static void mark_init(void) {
-    if (!s_mark_ready) {
-        for (uint32_t pin = MARK_AWAKE; pin <= MARK_RX; pin++) {
-            gpio_pin_clear(pin);
-            gpio_cfg_output(pin);
-        }
-        gpio_pin_set(MARK_AWAKE);
-        s_mark_ready = true;
-    }
-}
-
-static inline void mark_hi(uint32_t pin) {
-    if (s_mark_ready) {
-        gpio_pin_set(pin);
-    }
-}
-
-static inline void mark_lo(uint32_t pin) {
-    if (s_mark_ready) {
-        gpio_pin_clear(pin);
-    }
-}
 #define CSL_TIME_SAMPLES 4
 #define CSL_TIME_RX_SLACK_US 2000
 
@@ -254,8 +217,101 @@ static int32_t s_last_idx = -1; /* window closed last, for late rx events */
 
 hosal_rf_status_t __real_hosal_rf_ioctl(hosal_rf_ioctl_t ctl, void* p_arg);
 
+/* Radio clock reads (otPlatTimeGet and friends go to the RF MCU through
+ * HOSAL_RF_IOCTL_15P4_RTC_TIME_GET), counted to see what they cost per
+ * wake-up. A read that finds the RF MCU asleep has to wake it. */
+#define CLK_SLOW_US  100 /* a read this long probably woke the RF MCU */
+#define CLK_HIST     8   /* reads per awake period: 0..6, 7 and more */
+static struct {
+    uint32_t n;          /* reads */
+    uint32_t diag;       /* ... made by this file */
+    uint32_t pwr[4];     /* ... by RF state before the read */
+    uint32_t slow;       /* ... that took CLK_SLOW_US or more */
+    uint32_t slow_diag;
+    uint32_t us_sum;     /* time spent in all reads */
+    uint32_t slow_us_sum;
+    uint16_t max_us;
+    uint16_t cur, cur_diag; /* reads since the MCU last woke */
+    uint32_t awake;       /* awake periods ended by sleeping */
+    uint32_t hist[CLK_HIST];
+    uint32_t hist_diag[CLK_HIST];
+} s_clk;
+static volatile uint8_t s_clk_in_diag;
+
+/* the radio clock, read for this file's own records */
+static uint32_t diag_now(void) {
+    uint32_t t;
+
+    s_clk_in_diag++;
+    t = (uint32_t)otPlatTimeGet();
+    s_clk_in_diag--;
+    return t;
+}
+
+static void clk_read_count(uint8_t pwr, uint32_t cyc) {
+    uint16_t us = txt_us(cyc);
+    bool diag = s_clk_in_diag != 0;
+
+    s_clk.n++;
+    s_clk.pwr[pwr & 3]++;
+    s_clk.us_sum += us;
+    if (us > s_clk.max_us) {
+        s_clk.max_us = us;
+    }
+    if (us >= CLK_SLOW_US) {
+        s_clk.slow++;
+        s_clk.slow_us_sum += us;
+        if (diag) {
+            s_clk.slow_diag++;
+        }
+    }
+    if (diag) {
+        s_clk.diag++;
+        s_clk.cur_diag++;
+    }
+    s_clk.cur++;
+}
+
+/* called right before the MCU sleeps */
+static __attribute__((unused)) void clk_awake_end(void) {
+    s_clk.hist[s_clk.cur < CLK_HIST ? s_clk.cur : CLK_HIST - 1]++;
+    s_clk.hist_diag[s_clk.cur_diag < CLK_HIST ? s_clk.cur_diag
+                                              : CLK_HIST - 1]++;
+    s_clk.awake++;
+    s_clk.cur = 0;
+    s_clk.cur_diag = 0;
+}
+
+static void clk_print(cb_shell_out_t log_out) {
+    log_out("radio clock reads %lu, by csl diag %lu",
+            (unsigned long)s_clk.n, (unsigned long)s_clk.diag);
+    log_out(", total %lu us, max %u us\r\n", (unsigned long)s_clk.us_sum,
+            (unsigned)s_clk.max_us);
+    log_out("  RF before read: transition %lu, deep sleep %lu",
+            (unsigned long)s_clk.pwr[0], (unsigned long)s_clk.pwr[1]);
+    log_out(", sleep %lu, normal %lu\r\n", (unsigned long)s_clk.pwr[2],
+            (unsigned long)s_clk.pwr[3]);
+    log_out("  slow (>= %u us) %lu, by csl diag %lu", (unsigned)CLK_SLOW_US,
+            (unsigned long)s_clk.slow, (unsigned long)s_clk.slow_diag);
+    log_out(", %lu us\r\n", (unsigned long)s_clk.slow_us_sum);
+    log_out("  reads per awake period (%lu periods):",
+            (unsigned long)s_clk.awake);
+    for (uint32_t i = 0; i < CLK_HIST; i++) {
+        log_out(" %lu", (unsigned long)s_clk.hist[i]);
+    }
+    log_out("\r\n  ... of them by csl diag:");
+    for (uint32_t i = 0; i < CLK_HIST; i++) {
+        log_out(" %lu", (unsigned long)s_clk.hist_diag[i]);
+    }
+    log_out("\r\n");
+}
+
 hosal_rf_status_t __wrap_hosal_rf_ioctl(hosal_rf_ioctl_t ctl, void* p_arg) {
     uint8_t txt_pwr = (uint8_t)((COMM_SUBSYSTEM_AHB->COMM_SUBSYSTEM_INFO & 0x6) >> 1);
+    /* the cycle counter stops in low power: start it again after a wake-up */
+    if (!(DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk)) {
+        txt_start_counter();
+    }
     uint32_t txt_c = txt_cyc();
     hosal_rf_status_t ret = __real_hosal_rf_ioctl(ctl, p_arg);
     tx_trace_t* txt = s_txt_now;
@@ -286,6 +342,9 @@ hosal_rf_status_t __wrap_hosal_rf_ioctl(hosal_rf_ioctl_t ctl, void* p_arg) {
         txt->last_at = at;
     }
 
+    if (ctl == HOSAL_RF_IOCTL_15P4_RTC_TIME_GET) {
+        clk_read_count(txt_pwr, txt_cyc() - txt_c);
+    }
     if (ctl == HOSAL_RF_IOCTL_15P4_AUTO_STATE_SET) {
         s_as_ret = (uint8_t)ret;
     } else if (s_open && ctl != HOSAL_RF_IOCTL_15P4_RTC_TIME_GET
@@ -377,7 +436,7 @@ void __attribute__((weak)) ot_alarmMicroDebug(uint32_t* target, uint8_t* arms, b
 void __real_otPlatAlarmMicroFired(otInstance* instance);
 
 void __wrap_otPlatAlarmMicroFired(otInstance* instance) {
-    s_alarm = (uint32_t)otPlatTimeGet();
+    s_alarm = diag_now();
     ot_alarmMicroDebug(&s_alarm_target, &s_alarm_arms, &s_alarm_awake);
     s_alarm_valid = true;
     __real_otPlatAlarmMicroFired(instance);
@@ -419,17 +478,12 @@ void __wrap_otPlatRadioUpdateCslSampleTime(otInstance* instance,
 }
 
 otError __wrap_otPlatRadioReceive(otInstance* instance, uint8_t channel) {
-    mark_init();
     uint8_t pwr_open = rf_pwr();
     s_as_ret = 0xFF;
-    uint32_t before = (uint32_t)otPlatTimeGet();
+    uint32_t before = diag_now();
     otError error = __real_otPlatRadioReceive(instance, channel);
     uint8_t pwr_ready = rf_pwr();
     uint8_t on_ret = s_as_ret;
-    if (error == OT_ERROR_NONE) {
-        s_listening = true;
-        mark_hi(MARK_RXON);
-    }
     uint32_t sample;
 
     if (!s_open && find_sample(before, &sample)) {
@@ -441,7 +495,7 @@ otError __wrap_otPlatRadioReceive(otInstance* instance, uint8_t channel) {
         s_now.sample = sample;
         s_now.open = before;
         s_now.issued = before;
-        s_now.open_cmd = (uint32_t)otPlatTimeGet() - before;
+        s_now.open_cmd = diag_now() - before;
         s_now.to_sleep = UINT32_MAX;
         taskENTER_CRITICAL();
         if (s_wake_valid) {
@@ -468,11 +522,10 @@ otError __wrap_otPlatRadioReceive(otInstance* instance, uint8_t channel) {
  * planned times are recorded; when it really opens is not visible here. */
 otError __wrap_otPlatRadioReceiveAt(otInstance* instance, uint8_t channel,
                                     uint32_t start, uint32_t duration) {
-    mark_init();
-    uint32_t before = (uint32_t)otPlatTimeGet();
+    uint32_t before = diag_now();
     otError error = __real_otPlatRadioReceiveAt(instance, channel, start,
                                                 duration);
-    uint32_t after = (uint32_t)otPlatTimeGet();
+    uint32_t after = diag_now();
     uint32_t sample;
     csl_window_t w;
 
@@ -539,17 +592,15 @@ otError __wrap_otPlatRadioSleep(otInstance* instance) {
             r->rx_len = s_now.rx_len;
             r->seq = s_now.rx_seq;
             r->rx = (int32_t)(s_now.rx_start - s_now.sample);
-            int32_t cl = (int32_t)((uint32_t)otPlatTimeGet() - s_now.sample) / 10;
+            int32_t cl = (int32_t)(diag_now() - s_now.sample) / 10;
 
             r->close = cl > 32767 ? 32767 : cl < -32768 ? -32768 : (int16_t)cl;
             s_cr_last = (int32_t)(s_cr_logn % CR_LOG_N);
             s_cr_logn++;
         }
     }
-    uint32_t before = (uint32_t)otPlatTimeGet();
+    uint32_t before = diag_now();
     otError error = __real_otPlatRadioSleep(instance);
-    s_listening = false;
-    mark_lo(MARK_RXON);
 
     if (s_open) {
         s_now.close = before;
@@ -574,15 +625,12 @@ otError __wrap_otPlatRadioTransmit(otInstance* instance, otRadioFrame* frame) {
     if (s_open) {
         s_now.tx = true;
     }
-    mark_init();
-    mark_lo(MARK_RXON);
-    mark_hi(MARK_TX);
 
     tx_trace_t* t = &s_txt[s_txt_n % TXT_RECORDS];
 
     txt_start_counter();
     memset(t, 0, sizeof(*t));
-    t->at = (uint32_t)otPlatTimeGet();
+    t->at = diag_now();
     t->len = (uint8_t)frame->mLength;
     s_txt_c0 = txt_cyc();
     s_txt_now = t;
@@ -642,10 +690,6 @@ void __real_otPlatRadioTxDone(otInstance* instance, otRadioFrame* frame,
 
 void __wrap_otPlatRadioTxDone(otInstance* instance, otRadioFrame* frame,
                               otRadioFrame* ack, otError error) {
-    mark_lo(MARK_TX);
-    if (s_listening) {
-        mark_hi(MARK_RXON);
-    }
     __real_otPlatRadioTxDone(instance, frame, ack, error);
 }
 
@@ -656,9 +700,6 @@ void __wrap_otPlatRadioReceiveDone(otInstance* instance, otRadioFrame* frame,
     if (frame != NULL && error == OT_ERROR_NONE) {
         uint32_t ts = (uint32_t)frame->mInfo.mRxInfo.mTimestamp;
 
-        if (s_mark_ready) {
-            gpio_pin_toggle(MARK_RX);
-        }
         uint32_t n = s_total < CSL_TIME_RECORDS ? s_total : CSL_TIME_RECORDS;
 
         if (s_open
@@ -720,6 +761,14 @@ void __attribute__((weak)) ot_alarmSlowTimerCal(uint32_t* hz_x10, uint32_t* fixe
     *hz_x10 = 0;
     *fixed_us = 0;
     *samples = 0;
+}
+void __attribute__((weak)) ot_alarmWakeErr(int idx, int clear, uint32_t* n, uint32_t* late,
+                                           int32_t* min_us, int32_t* avg_us, int32_t* max_us,
+                                           int32_t* min_ppm, int32_t* max_ppm) {
+    (void)idx;
+    (void)clear;
+    *n = *late = 0;
+    *min_us = *avg_us = *max_us = *min_ppm = *max_ppm = 0;
 }
 
 #ifdef CONFIG_HOSAL_SOC_IDLE_SLEEP
@@ -823,6 +872,70 @@ static volatile bool s_nosleep;
 void __real_vPortSuppressTicksAndSleep(TickType_t expected_idle);
 void __real_lpm_enter_low_power_mode(void);
 
+/* Sleep mask bits: how often each is set, how long it is held, and how many
+ * idle calls it refused (2026-12-21: find what keeps the MCU awake) */
+#define MASK_BITS 8
+static struct {
+    uint32_t sets[MASK_BITS];    /* 0 -> 1 */
+    uint32_t held_us[MASK_BITS]; /* finished holds */
+    uint32_t max_us[MASK_BITS];
+    uint32_t since[MASK_BITS];   /* start of the hold in progress */
+    uint32_t refused[MASK_BITS];
+} s_mask;
+
+void __real_lpm_low_power_mask(uint32_t mask);
+void __real_lpm_low_power_unmask(uint32_t unmask);
+
+static uint32_t mask_get(void) {
+    uint32_t mask = 0;
+
+    hosal_get_lpm_ioctrl(HOSAL_LPM_GET_MASK, &mask);
+    return mask;
+}
+
+static void mask_track(uint32_t before, uint32_t after) {
+    uint32_t now = diag_now();
+
+    for (uint32_t b = 0; b < MASK_BITS; b++) {
+        uint32_t m = 1UL << b;
+
+        if (!(before & m) && (after & m)) {
+            s_mask.sets[b]++;
+            s_mask.since[b] = now;
+        } else if ((before & m) && !(after & m)) {
+            uint32_t d = now - s_mask.since[b];
+
+            s_mask.held_us[b] += d;
+            if (d > s_mask.max_us[b]) {
+                s_mask.max_us[b] = d;
+            }
+        }
+    }
+}
+
+/* also called from interrupts (UART) */
+void __wrap_lpm_low_power_mask(uint32_t mask) {
+    uint32_t primask = __get_PRIMASK();
+    uint32_t before;
+
+    __disable_irq();
+    before = mask_get();
+    __real_lpm_low_power_mask(mask);
+    mask_track(before, mask_get());
+    __set_PRIMASK(primask);
+}
+
+void __wrap_lpm_low_power_unmask(uint32_t unmask) {
+    uint32_t primask = __get_PRIMASK();
+    uint32_t before;
+
+    __disable_irq();
+    before = mask_get();
+    __real_lpm_low_power_unmask(unmask);
+    mask_track(before, mask_get());
+    __set_PRIMASK(primask);
+}
+
 void __wrap_vPortSuppressTicksAndSleep(TickType_t expected_idle) {
     uint32_t mask = 0;
     TickType_t before;
@@ -843,10 +956,15 @@ void __wrap_vPortSuppressTicksAndSleep(TickType_t expected_idle) {
             | HOSAL_LOW_POWER_MASK_BIT_TASK_ADC)) {
         s_slp.other++;
     }
+    for (uint32_t b = 0; b < MASK_BITS; b++) {
+        if (mask & (1UL << b)) {
+            s_mask.refused[b]++;
+        }
+    }
     if (mask == 0 && s_close_idx >= 0) {
         csl_window_t* w = &s_ring[s_close_idx];
 
-        w->to_sleep = (uint32_t)otPlatTimeGet() - w->close;
+        w->to_sleep = diag_now() - w->close;
         s_close_idx = -1;
     }
     if (s_nosleep) {
@@ -858,7 +976,7 @@ void __wrap_vPortSuppressTicksAndSleep(TickType_t expected_idle) {
     __real_vPortSuppressTicksAndSleep(expected_idle);
     s_slp.asleep_ms += (xTaskGetTickCount() - before) * portTICK_PERIOD_MS;
     if (s_slp.entered != entered) {
-        s_wake_time = (uint32_t)otPlatTimeGet();
+        s_wake_time = diag_now();
         s_wake_valid = true;
     }
 }
@@ -872,9 +990,8 @@ void __wrap_lpm_enter_low_power_mode(void) {
         s_slp.shallow++;
     }
     s_slp.planned_ms += s_expected * portTICK_PERIOD_MS;
-    mark_lo(MARK_AWAKE);
+    clk_awake_end();
     __real_lpm_enter_low_power_mode();
-    mark_hi(MARK_AWAKE);
     rco_sample();
 
     /* interrupts are still disabled: what woke the MCU is still pending */
@@ -920,6 +1037,26 @@ static void sleep_stats_print(cb_shell_out_t log_out) {
     }
     log_out("  mask now 0x%lx\r\n", (unsigned long)mask);
     {
+        static const char* const names[MASK_BITS] = {
+            "hci", "host", "ble", "adc", "detached", "cli", "alarm", "bit7"};
+        uint32_t now = diag_now();
+
+        for (uint32_t b = 0; b < MASK_BITS; b++) {
+            uint32_t held = s_mask.held_us[b];
+
+            if (mask & (1UL << b)) {
+                held += now - s_mask.since[b]; /* still held */
+            }
+            if (s_mask.sets[b] == 0 && !(mask & (1UL << b))) {
+                continue;
+            }
+            log_out("  mask %s: set %lu, refused idle %lu", names[b],
+                    (unsigned long)s_mask.sets[b], (unsigned long)s_mask.refused[b]);
+            log_out(", held %lu us, max %lu us\r\n", (unsigned long)held,
+                    (unsigned long)s_mask.max_us[b]);
+        }
+    }
+    {
         uint32_t target = RCO32K_CAL->cal32k_cfg0.bit.cfg_cal32k_target;
         rco32k_result0_t res = {.reg = RCO32K_CAL->cal32k_result0.reg};
 
@@ -945,8 +1082,17 @@ static void sleep_stats_print(cb_shell_out_t log_out) {
 }
 
 static void sleep_stats_clear(void) {
+    uint32_t mask = mask_get();
+    uint32_t now = diag_now();
+
     memset(&s_slp, 0, sizeof(s_slp));
     s_slp.since = xTaskGetTickCount();
+    memset(&s_mask, 0, sizeof(s_mask));
+    for (uint32_t b = 0; b < MASK_BITS; b++) {
+        if (mask & (1UL << b)) {
+            s_mask.since[b] = now;
+        }
+    }
 }
 #else
 static void rco_window(csl_window_t* w) {
@@ -1113,6 +1259,7 @@ static int cli_cmd_csltime(int argc, char** argv, cb_shell_out_t log_out,
         s_ev_total = 0;
         s_ev_crc_total = 0;
         s_ev_outside = 0;
+        memset(&s_clk, 0, sizeof(s_clk));
 #ifdef CONFIG_HOSAL_SOC_IDLE_SLEEP
         sleep_stats_clear();
 #endif
@@ -1121,6 +1268,12 @@ static int cli_cmd_csltime(int argc, char** argv, cb_shell_out_t log_out,
         s_rxat_base[1] = otPortRxAtLate;
         s_rxat_base[2] = otPortRxAtRebook;
 #endif
+        {
+            uint32_t a, b;
+            int32_t  c, d, e, f, g;
+            ot_alarmWakeErr(0, 1, &a, &b, &c, &d, &e, &f, &g);
+            ot_alarmWakeErr(1, 1, &a, &b, &c, &d, &e, &f, &g);
+        }
         taskEXIT_CRITICAL();
         log_out("csltime cleared\r\n");
         return 0;
@@ -1287,8 +1440,7 @@ static int cli_cmd_csltime(int argc, char** argv, cb_shell_out_t log_out,
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "abs") == 0) {
-        /* absolute radio-clock times (us), to line up with the PPK2 trace:
-         * GPIO2 rises when the receive command is sent (call) */
+        /* absolute radio-clock times (us), to line up with the PPK2 trace */
         log_out("abs: call open close sample flags\r\n");
         for (uint32_t i = 0; i < n; i++) {
             log_out("abs %lu %lu", (unsigned long)snap[i].issued,
@@ -1352,6 +1504,22 @@ static int cli_cmd_csltime(int argc, char** argv, cb_shell_out_t log_out,
             log_out("slowtimer: not calibrated yet (32000 Hz assumed)\r\n");
         }
     }
+    for (int k = 0; k < 2; k++) {
+        /* handled minus asked, waits asleep with the calibration in use */
+        uint32_t wn, wlate;
+        int32_t  wmin, wavg, wmax, pmin, pmax;
+        ot_alarmWakeErr(k, 0, &wn, &wlate, &wmin, &wavg, &wmax, &pmin, &pmax);
+        if (wn) {
+            log_out("wake error %s: n %lu", k ? "waits >= 200 ms" : "waits < 200 ms",
+                    (unsigned long)wn);
+            log_out(", min %ld avg %ld max %ld us", (long)wmin, (long)wavg, (long)wmax);
+            log_out(", later than asked %lu", (unsigned long)wlate);
+            if (k) {
+                log_out(", ppm %ld..%ld", (long)pmin, (long)pmax);
+            }
+            log_out("\r\n");
+        }
+    }
 #if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
     log_out("receive-at sent to radio %lu, late (< 2 ms before start) %lu",
             (unsigned long)(otPortRxAtSent - s_rxat_base[0]),
@@ -1362,6 +1530,7 @@ static int cli_cmd_csltime(int argc, char** argv, cb_shell_out_t log_out,
 #ifdef CONFIG_HOSAL_SOC_IDLE_SLEEP
     sleep_stats_print(log_out);
 #endif
+    clk_print(log_out);
     return 0;
 }
 

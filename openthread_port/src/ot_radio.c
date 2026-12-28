@@ -11,6 +11,7 @@
 //=============================================================================
 //                Include
 //=============================================================================
+#include "ot_sed_cfg.h" /* first: the SSED / SED values, see that file */
 #include "string.h"
 // #include <openthread-system.h>
 #include <assert.h>
@@ -245,6 +246,23 @@ static uint64_t longtime_to_longlong_time(uint32_t* prev32Time,
     *prev32Time = now32Time;
 
     return ((uint64_t)*timerWraps << 32) + now32Time;
+}
+
+/* Extends a 32-bit corrected radio time stamp (rx frame, ack) to 64 bits
+ * against otPlatTimeGet(), so it shares the wrap count of the time that
+ * OpenThread compares it with. Separate wrap counters drifted apart (one
+ * counts a wrap the other does not), which put the stamp 2^32 us off and
+ * moved a parent's CSL transmissions by 2^32 us mod the period (1032.7 ms
+ * at 3 s, 2026-12-24). The stamp may be a little ahead of now. */
+static uint64_t otPortTimeExtend(uint32_t aTime32)
+{
+#if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1)
+    uint64_t now = otPlatTimeGet();
+    return now - (uint64_t)(int64_t)(int32_t)((uint32_t)now - aTime32);
+#else
+    static uint32_t timerWraps = 0U, prev32Time = 0U;
+    return longtime_to_longlong_time(&prev32Time, aTime32, &timerWraps);
+#endif
 }
 
 static void ReverseExtAddress(otExtAddress* aReversed,
@@ -804,7 +822,7 @@ otError otPlatRadioReceive(otInstance *aInstance, uint8_t aChannel)
         }
     }
 
-    return OT_ERROR_NONE;
+    return error;
 }
 
 
@@ -816,6 +834,18 @@ otError otPlatRadioReceive(otInstance *aInstance, uint8_t aChannel)
  *                                      OT_ERROR_BUSY               The radio was transmiting.
  *                                      OT_ERROR_INVALID_STATE      The radio was disabled.
  */
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
+/* When a transmission dropped the booked receive window, book it again:
+ * 0 = as soon as the transmission is done;
+ * 1 = only when OpenThread puts the radio to sleep, so nothing is booked on
+ *     the radio while a data poll waits for its ACK and the frame after it
+ *     (one poll per fragment). */
+#ifndef OT_PORT_RX_AT_REBOOK_ON_SLEEP
+#define OT_PORT_RX_AT_REBOOK_ON_SLEEP 0
+#endif
+static void rxAtRebookAfterTx(void);
+#endif
+
 otError otPlatRadioSleep(otInstance *aInstance)
 {
     OT_UNUSED_VARIABLE(aInstance);
@@ -832,6 +862,9 @@ otError otPlatRadioSleep(otInstance *aInstance)
             lmac15p4_auto_state_set(false);
             sAuto_State_Set = false;
         }
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1) && OT_PORT_RX_AT_REBOOK_ON_SLEEP
+        rxAtRebookAfterTx();
+#endif
     }
 
     return error;
@@ -1384,6 +1417,9 @@ const sh_cmd_t g_cli_cmd_cslie STATIC_CLI_CMD_ATTRIBUTE = {
 #ifndef OT_PORT_CSL_CLOCK_TRACK
 #define OT_PORT_CSL_CLOCK_TRACK 0
 #endif
+#ifndef OT_PORT_RTC_SLEEP_PPB
+#define OT_PORT_RTC_SLEEP_PPB 0 /* starting sleep rate, see ot_alarm.c */
+#endif
 #if OT_PORT_CSL_CLOCK_TRACK
 #define CSL_TRACK_MIN_T_US   500000UL   /* shorter: the rate is too noisy */
 #define CSL_TRACK_MAX_T_US   120000000UL
@@ -1497,9 +1533,9 @@ static int cli_cmd_csltrack(int argc, char **argv, cb_shell_out_t log_out, void 
     }
     if (argc > 1 && strcmp(argv[1], "reset") == 0)
     {
-        sCslTrackN = sCslTrackUsed = 0; /* start over from no correction */
+        sCslTrackN = sCslTrackUsed = 0; /* start over from the built-in values */
         otPortRtcPpbSet(0);
-        otPortRtcSleepPpbSet(0);
+        otPortRtcSleepPpbSet(OT_PORT_RTC_SLEEP_PPB);
     }
     if (argc > 1 && strcmp(argv[1], "log") == 0)
     {
@@ -1574,7 +1610,8 @@ uint32_t otPortRxAtRebook;    /* ... sent again right after a transmission */
 
 /* A transmission seems to drop the radio's pending receive reservation, and
  * OpenThread books the window again only later, often too late for a 200 us
- * lead. Book it again as soon as the transmission is done. */
+ * lead. Book it again as soon as the transmission is done, or when OpenThread
+ * puts the radio to sleep (OT_PORT_RX_AT_REBOOK_ON_SLEEP). */
 static void rxAtRebookAfterTx(void)
 {
     if (sRxAtRebook && !sRxAtValid &&
@@ -1587,6 +1624,7 @@ static void rxAtRebookAfterTx(void)
     }
     sRxAtRebook = false;
 }
+
 #endif
 
 otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
@@ -1595,8 +1633,10 @@ otError otPlatRadioTransmit(otInstance *aInstance, otRadioFrame *aFrame)
     OT_UNUSED_VARIABLE(aFrame);
 #if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
 #if OT_PORT_RX_AT_ONCE
-    /* a transmission seems to drop the radio's pending receive reservation */
-    sRxAtRebook = sRxAtValid;
+    /* a transmission seems to drop the radio's pending receive reservation;
+     * keep a rebook still owed by an earlier transmission (several polls in
+     * a row before the radio is put to sleep) */
+    sRxAtRebook = sRxAtRebook || sRxAtValid;
     sRxAtValid  = false;
 #endif
 #endif
@@ -1899,7 +1939,12 @@ void otPlatRadioUpdateCslSampleTime(otInstance *aInstance, uint32_t aCslSampleTi
     sCslSampleTime = aCslSampleTime;
     /* The radio puts "sample time - its now" in the CSL IE of our enhanced
      * ACKs, sent within a few ms. Keep that difference in corrected time:
-     * shift by the current offset only, do not rescale the whole period. */
+     * shift by the current offset only, do not rescale the whole period.
+     * With no awake correction (ppb 0) the sleep correction still moves
+     * corrected time away from radio time after every sleep, and the ACK
+     * phase was off by that whole offset (2026-12-23): convert it then too.
+     * With ppb 0 the conversion is only that offset, so no read of the radio
+     * clock: that read delays the window booked right after this call. */
     if (otPortRtcPpbGet() != 0)
     {
         uint32_t raw = otPortRtcRawNow();
@@ -1907,7 +1952,7 @@ void otPlatRadioUpdateCslSampleTime(otInstance *aInstance, uint32_t aCslSampleTi
     }
     else
     {
-        lmac15p4_csl_sample_time_update(sCslSampleTime);
+        lmac15p4_csl_sample_time_update(otPortRtcCorToRaw(aCslSampleTime));
     }
 }
 
@@ -2173,10 +2218,12 @@ void ot_radioTask(ot_system_event_t trxEvent)
             otRadio_var.pTxFrame = NULL;
             otRadio_var.tstx = 0;
 #if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1) && OT_PORT_RX_AT_ONCE
+#if !OT_PORT_RX_AT_REBOOK_ON_SLEEP
             rxAtRebookAfterTx();
 #endif
+#endif
 
-            if (trxEvent & OT_SYSTEM_EVENT_RADIO_TX_DONE_NO_ACK_REQ) 
+            if (trxEvent & OT_SYSTEM_EVENT_RADIO_TX_DONE_NO_ACK_REQ)
             {
                 otPlatRadioTxDone(otRadio_var.aInstance, txframe, NULL, OT_ERROR_NONE);
             }
@@ -2253,7 +2300,6 @@ void ot_radioTask(ot_system_event_t trxEvent)
 static void _TxDoneEvent(uint32_t tx_status)
 {
     uint32_t ack_now32Time = 0U;
-    static uint32_t ack_timerWraps = 0U, ack_prev32Time = 0U;
     otRadioFrame *txframe;
     uint8_t ack_rssi = 127;
     // log_info("tx d");
@@ -2350,7 +2396,7 @@ static void _TxDoneEvent(uint32_t tx_status)
                     otRadio_var.pAckFrame->mInfo.mRxInfo.mRssi = -(int8_t)ack_rssi;
                     otRadio_var.pAckFrame->mInfo.mRxInfo.mLqi = ((RAFAEL_RECEIVE_SENSITIVITY - mag) * 0xFF) / RAFAEL_RECEIVE_SENSITIVITY;
                 }
-                otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp = longtime_to_longlong_time(&ack_prev32Time, ack_now32Time, &ack_timerWraps);
+                otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp = otPortTimeExtend(ack_now32Time);
 #if defined(CONFIG_OT_BAND_SUBG_915)
                 otRadio_var.pAckFrame->mInfo.mRxInfo.mTimestamp -= OT_BAND_ACK_TS_ADJUST_US(otRadio_var.pAckFrame->mLength);
 #elif defined(CONFIG_OT_BAND_2P4G)
@@ -2383,7 +2429,6 @@ static void _RxDoneEvent(uint16_t packet_length, uint8_t *rx_data_address,
 {
     otRadio_rxFrame_t *p = NULL;
     uint32_t rx_now32Time = 0U;
-    static uint32_t rx_timerWraps = 0U, rx_prev32Time = 0U;    
     static uint8_t rx_done_cnt = 0;
     uint8_t pending_bit_status = 0;
 
@@ -2424,13 +2469,17 @@ static void _RxDoneEvent(uint16_t packet_length, uint8_t *rx_data_address,
 #endif
             // rx_now32Time = otPlatAlarmMicroGetNow();
             // rx_now32Time = otPlatTimeGet() - (255 *10);
-            p->frame.mInfo.mRxInfo.mTimestamp = longtime_to_longlong_time(&rx_prev32Time, rx_now32Time, &rx_timerWraps);
+            p->frame.mInfo.mRxInfo.mTimestamp = otPortTimeExtend(rx_now32Time);
             // log_info("rx time %ld", p->frame.mInfo.mRxInfo.mTimestamp);
             memcpy(p->frame.mPsdu, (rx_data_address + 8), (packet_length-9));
             p->frame.mLength = (packet_length-9);
             p->frame.mChannel = sCurrentChannel;
             p->frame.mInfo.mRxInfo.mRssi = -rssi;
-            p->frame.mInfo.mRxInfo.mLqi = ((RAFAEL_RECEIVE_SENSITIVITY - rssi) * 0xFF) / RAFAEL_RECEIVE_SENSITIVITY;
+            {
+                /* rssi weaker than the sensitivity gives LQI 0, not a wrapped value */
+                uint8_t mag = (rssi > RAFAEL_RECEIVE_SENSITIVITY) ? RAFAEL_RECEIVE_SENSITIVITY : rssi;
+                p->frame.mInfo.mRxInfo.mLqi = ((RAFAEL_RECEIVE_SENSITIVITY - mag) * 0xFF) / RAFAEL_RECEIVE_SENSITIVITY;
+            }
 
 #if defined(CONFIG_OT_DEVICE_TYPE_RCP) && !defined(CONFIG_OT_BAND_SUBG_915)
             p->frame.mInfo.mRxInfo.mTimestamp -= (2500);
@@ -2576,7 +2625,7 @@ static int _cli_cmd_mac_csma(int argc, char **argv, cb_shell_out_t log_out, void
 
     do
     {    
-        if(argc < 3)
+        if(argc < 4)
         {
             log_out("mac_csma max_be min_be backoffs\r\n");
             break;
