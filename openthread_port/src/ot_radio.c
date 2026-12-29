@@ -163,7 +163,7 @@ typedef struct _otRadio_t {
 
     uint32_t dbgRxFrameNum;
     uint32_t dbgFrameNum;
-    uint32_t dbgMaxAckFrameLenth;
+    uint32_t dbgMaxAckFrameLength;
     uint32_t dbgMaxPendingFrameNum;
 
     uint8_t buffPool[TOTAL_RX_FRAME_SIZE * (OTRADIO_RX_FRAME_BUFFER_NUM + 2)];
@@ -381,7 +381,7 @@ void otPlatRadioGetIeeeEui64(otInstance *aInstance, uint8_t *aIeeeEui64)
  * @brief                               Get the current estimated time(in microseconds) of the radio chip.
  *
  *                                      This microsecond timer must be a free-running timer. The timer must
- *                                      continue to advance with microsecond presision even when the radio is
+ *                                      continue to advance with microsecond precision even when the radio is
  *                                      in the sleep state.
  *
  * @param aInstance                     The OpenThread instance structure.
@@ -551,7 +551,7 @@ otError otPlatRadioSetFemLnaGain(otInstance *aInstance, int8_t aGain)
 }
 
 /**
- * @brief                               Set the PAN ID for address filitering.
+ * @brief                               Set the PAN ID for address filtering.
  *
  * @param aInstance                     The OpenThread instance structure.
  * @param aPanId                        The IEEE 802.15.4 PAN ID.
@@ -573,7 +573,7 @@ void otPlatRadioSetPanId(otInstance *aInstance, uint16_t aPanId)
  * @brief                               Enable or disable promiscuous mode.
  *
  * @param aInstance                     The OpenThread instance structure.
- * @param aEnable                       TURE to enable or FALSE to disable promiscuous mode.
+ * @param aEnable                       TRUE to enable or FALSE to disable promiscuous mode.
  */
 void otPlatRadioSetPromiscuous(otInstance *aInstance, bool aEnable)
 {
@@ -587,7 +587,7 @@ void otPlatRadioSetPromiscuous(otInstance *aInstance, bool aEnable)
 }
 
 /**
- * @brief                               Set the Short Address for address filitering.
+ * @brief                               Set the Short Address for address filtering.
  *
  * @param aInstance                     The OpenThread instance structure.
  * @param aAddress                      The IEEE 802.15.4 Short Address.
@@ -607,7 +607,7 @@ void otPlatRadioSetShortAddress(otInstance *aInstance, uint16_t aAddress)
  * @brief                               Set the radio's transmit power in dBm.
  *
  * @param aInstance                     The OpenThread instance structure.
- * @param aPower                        The transimit power in dBm.
+ * @param aPower                        The transmit power in dBm.
  * @return otError                      OT_ERROR_NONE               Successfully set the transmit power.
  *                                      OT_ERROR_INVALID_ARGS       aPower is out of range.
  *                                      OT_ERROR_NOT_IMPLEMENTED    Transmit power configuration via
@@ -673,11 +673,11 @@ otError otPlatRadioEnable(otInstance *aInstance)
 /**
  * @brief                               Enable/Disable source address match feature.
  *
- *                                      The source address match feature controls how the radio layer descides
+ *                                      The source address match feature controls how the radio layer decides
  *                                      the "frame pending" bit for acks sent in response to data request commands
  *                                      from children.
  *
- *                                      If disable, the radio layer must set the "frame panding" on all acks to
+ *                                      If disable, the radio layer must set the "frame pending" on all acks to
  *                                      data request commands.
  *
  *                                      If enable, the radio layer uses the source address match table to determine
@@ -701,7 +701,7 @@ void otPlatRadioEnableSrcMatch(otInstance *aInstance, bool aEnable)
 }
 
 /**
- * @brief                               Biging the energy scan sequence on the radio.
+ * @brief                               Begin the energy scan sequence on the radio.
  *                                      The function is used when radio provides OT_RADIO_CAPS_ENERGY_SCAN capability.
  *
  * @param aInstance                     The OpenThread instance structure.
@@ -759,7 +759,7 @@ int8_t otPlatRadioGetRssi(otInstance *aInstance)
  *                                      otPlatRadioTransmit() to request transmission.
  *
  * @param aInstance                     The OpenThread instance structure.
- * @return otRadioFrame*                A pointer ti the transimit frame buffer.
+ * @return otRadioFrame*                A pointer to the transmit frame buffer.
  */
 otRadioFrame *otPlatRadioGetTransmitBuffer(otInstance *aInstance)
 {
@@ -792,7 +792,7 @@ bool otPlatRadioIsEnabled(otInstance *aInstance)
  * @param aInstance                     The OpenThread instance structure.
  * @param aChannel                      The channel to use for receiving.
  * @return otError                      OT_ERROR_NONE               Successfully transitioned to Receive.
- *                                      OT_ERROR_INVALID_STATE      The radio was disabled or transmiting.
+ *                                      OT_ERROR_INVALID_STATE      The radio was disabled or transmitting.
  */
 otError otPlatRadioReceive(otInstance *aInstance, uint8_t aChannel)
 {
@@ -831,7 +831,7 @@ otError otPlatRadioReceive(otInstance *aInstance, uint8_t aChannel)
  *
  * @param aInstance                     The OpenThread instance structure.
  * @return otError                      OT_ERROR_NONE               Successfully transitioned to Sleep.
- *                                      OT_ERROR_BUSY               The radio was transmiting.
+ *                                      OT_ERROR_BUSY               The radio was transmitting.
  *                                      OT_ERROR_INVALID_STATE      The radio was disabled.
  */
 #if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)

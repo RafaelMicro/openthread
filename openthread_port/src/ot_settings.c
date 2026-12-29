@@ -46,7 +46,7 @@ otError otPlatSettingsGet(otInstance *aInstance, uint16_t aKey, int aIndex, uint
     char            key[OT_MAX_KEY_LEN];
     uint32_t        bitmapArray[OT_MAX_ENTRY_BITMAP];
     int             slot;
-    size_t          valuLength = 0;
+    size_t          valueLength = 0;
     otError         ret = OT_ERROR_NONE;
     struct env_node_obj obj;
 
@@ -59,8 +59,8 @@ otError otPlatSettingsGet(otInstance *aInstance, uint16_t aKey, int aIndex, uint
         }
 
         sprintf(key, "ot-bm-%x", aKey);
-        efd_get_env_blob(key, bitmapArray, OT_MAX_ENTRY_BITMAP * 4, (size_t *)&valuLength);
-        if (valuLength != OT_MAX_ENTRY_BITMAP * 4) {
+        efd_get_env_blob(key, bitmapArray, OT_MAX_ENTRY_BITMAP * 4, (size_t *)&valueLength);
+        if (valueLength != OT_MAX_ENTRY_BITMAP * 4) {
             ret = OT_ERROR_NOT_FOUND;
             break;
         }
@@ -84,8 +84,8 @@ otError otPlatSettingsGet(otInstance *aInstance, uint16_t aKey, int aIndex, uint
 
         if (aValueLength) {
             if (aValue) {
-                efd_get_env_blob(key, aValue, *aValueLength, (size_t *)&valuLength);
-                memcpy(aValueLength, &valuLength, sizeof(uint16_t));
+                efd_get_env_blob(key, aValue, *aValueLength, (size_t *)&valueLength);
+                memcpy(aValueLength, &valueLength, sizeof(uint16_t));
             }
             else {
                 memcpy(aValueLength, &obj.value_len, sizeof(uint16_t));

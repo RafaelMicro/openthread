@@ -50,16 +50,6 @@ sdk_add_private_include_directories(
     ${CMAKE_SOURCE_DIR}/components/network/thread/openthread/examples/config
 )
 
-if((${CONFIG_CHIP} STREQUAL "RF1301") OR (${CONFIG_CHIP} STREQUAL "RT584H") OR (${CONFIG_CHIP} STREQUAL "RT584L") OR (${CONFIG_CHIP} STREQUAL "RT584LC4") OR (${CONFIG_CHIP} STREQUAL "RT584HA4"))
-sdk_add_include_directories(
-    ${CMAKE_SOURCE_DIR}/components/platform/hosal/hosal_rt584/Inc
-)
-elseif((${CONFIG_CHIP} STREQUAL "RT581") OR (${CONFIG_CHIP} STREQUAL "RT582") OR (${CONFIG_CHIP} STREQUAL "RT583"))
-sdk_add_include_directories(
-    ${CMAKE_SOURCE_DIR}/components/platform/hosal/hosal_rt582/Inc
-)
-endif()
-
 sdk_library_add_sources(
     src/ot_alarm.c
     src/ot_crypto.c
@@ -86,7 +76,7 @@ else()
     sdk_library_add_sources(src/ot_uart.c)
 endif()
 
-# sleep behaviour of the ot-cli-mtd-sleep project; the switch is set in ../CMakeLists.txt
+# Sleepy child (CONFIG_OT_CSL_SLEEPY_CHILD); the switch is set in ../CMakeLists.txt
 if(OT_PORT_CLI_SLEEP)
     sdk_library_add_sources(src/ot_cli_sleep.c)
 endif()

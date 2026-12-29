@@ -7,7 +7,7 @@
  * 2.4 GHz is the original code path and needs nothing from this header.
  *
  * 915 MHz Sub-G runs OpenThread in PROPRIETARY radio mode on the Rafael Sub-G
- * O-QPSK 800 kchip/s PHY (RT584 family only). The channel plan
+ * O-QPSK 800 kchip/s PHY (RT584 series only). The channel plan
  * comes from Kconfig OT_SUBG_*: defaults follow the Silicon Labs single-band
  * proprietary sub-GHz plan (page 23, channel 0-24, 903.0 MHz + 1 MHz * ch).
  * OT_SUBG_CHANNEL_PAGE and the channel mask are only needed by the OpenThread
@@ -50,7 +50,7 @@ extern "C" {
 
 /* ---- PHY / MAC parameters (us unless noted) ------------------------------ */
 
-/* O-QPSK 800 kchip/s (HOSAL_RF_PHY_DATA_RATE_OQPSK_800K, RT584 family only).
+/* O-QPSK 800 kchip/s (HOSAL_RF_PHY_DATA_RATE_OQPSK_800K, RT584 series only).
  * One symbol is 32 chips = 40 us, 2.5x the 2.4 GHz symbol time (16 us), so the
  * 2.4 GHz timing values are scaled by 2.5. Derived, not from a specification. */
 #define OT_BAND_SUBG_DATA_RATE            HOSAL_RF_PHY_DATA_RATE_OQPSK_800K
@@ -87,8 +87,12 @@ extern "C" {
 #endif /* CONFIG_OT_BAND_SUBG_915 */
 
 /* 2.4 GHz is the original code path. Older .config files carry no band symbol,
- * so it is also the fallback when neither band is selected. */
+ * so it is also the fallback when neither band is selected. A chip that can use
+ * both bands must select one: its default in Kconfig is 915 MHz. */
 #if !defined(CONFIG_OT_BAND_SUBG_915) && !defined(CONFIG_OT_BAND_2P4G)
+#if defined(CONFIG_SOC_SERIES_RT584) && SOC_HAS(SUBG)
+#error "No radio band: add CONFIG_OT_BAND_SUBG_915=y or CONFIG_OT_BAND_2P4G=y to the .config (menu OT RADIO BAND)"
+#endif
 #define CONFIG_OT_BAND_2P4G 1
 #endif
 
