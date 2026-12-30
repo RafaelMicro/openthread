@@ -77,7 +77,8 @@
 
 /* The build links with -Wl,--wrap=vTaskStepTick exactly when this is 1
  * (CMakeLists.txt has the same rule), so ot_alarm.c then defines the wrapper. */
-#if (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1) && OT_PORT_SLEEPY_CHILD && \
+#if defined(CONFIG_HOSAL_SOC_IDLE_SLEEP) && (CONFIG_HOSAL_SOC_IDLE_SLEEP == 1) && \
+    OT_PORT_SLEEPY_CHILD && \
     (OT_PORT_SSED_TUNING || OT_PORT_SED_TUNING) && \
     (OT_PORT_CHIP_RT584 || OT_PORT_CHIP_RT58X)
 #define OT_PORT_STEP_TICK_WRAP 1
@@ -126,10 +127,26 @@
  *   OT_PORT_CSL_PHASE_LATENCY_US 0, OT_PORT_CSL_PHASE_PER_BYTE_US 0,
  *   OT_PORT_CSL_MAX_FRAME_RETRIES, OT_PORT_CSL_UNCERTAINTY */
 
-/* ---- CSL parent, every build ----
- * not measured yet (port default):
- *   OPENTHREAD_CONFIG_CSL_TRANSMIT_TIME_AHEAD, OPENTHREAD_CONFIG_MAC_CSL_REQUEST_AHEAD_US,
- *   OT_PORT_CSL_TX_LEAD_BASE_US 0, OT_PORT_CSL_TX_LEAD_PER_BYTE_US 0 */
+/* ---- CSL parent, every build: transmit call to on air, plus a part per byte ----
+ * 2026-12-30: with the port defaults RT582 sent every CSL frame 2.0-2.4 ms late
+ * to a Nordic child (sniffer; TC041, TC056, TC127, TC129), past the 1.4 ms the
+ * child's window allows at 1 s. RT584's values for a start; to check on RT582.
+ * The lead is also used by a sleepy child for CSL_IE_TIMED_TX below. */
+#ifndef OPENTHREAD_CONFIG_CSL_TRANSMIT_TIME_AHEAD
+#define OPENTHREAD_CONFIG_CSL_TRANSMIT_TIME_AHEAD 4000
+#endif
+#ifndef OPENTHREAD_CONFIG_MAC_CSL_REQUEST_AHEAD_US
+#define OPENTHREAD_CONFIG_MAC_CSL_REQUEST_AHEAD_US 7000
+#endif
+#ifndef OT_PORT_CSL_TX_LEAD_BASE_US
+#define OT_PORT_CSL_TX_LEAD_BASE_US 2210
+#endif
+#ifndef OT_PORT_CSL_TX_LEAD_PER_BYTE_US
+#define OT_PORT_CSL_TX_LEAD_PER_BYTE_US 6
+#endif
+#ifndef OT_PORT_CSL_TX_MAX_CSMA_BACKOFFS
+#define OT_PORT_CSL_TX_MAX_CSMA_BACKOFFS 1
+#endif
 
 /* ---- microsecond alarm, every build ----
  * not measured yet (port default): OT_PORT_US_ALARM_EARLY_FIXED_US 0 */
@@ -236,12 +253,6 @@
  * for a start ("cslie log" shows how far off they are). */
 #ifndef OT_PORT_CSL_IE_TIMED_TX
 #define OT_PORT_CSL_IE_TIMED_TX 1
-#endif
-#ifndef OT_PORT_CSL_TX_LEAD_BASE_US
-#define OT_PORT_CSL_TX_LEAD_BASE_US 2210
-#endif
-#ifndef OT_PORT_CSL_TX_LEAD_PER_BYTE_US
-#define OT_PORT_CSL_TX_LEAD_PER_BYTE_US 6
 #endif
 #ifndef OT_PORT_CSL_IE_TX_OFFSET_US
 #define OT_PORT_CSL_IE_TX_OFFSET_US 0
