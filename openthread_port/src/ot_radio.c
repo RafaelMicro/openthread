@@ -24,6 +24,10 @@
 #include <openthread/platform/time.h>
 #include <openthread_port.h>
 
+#include "FreeRTOS.h"
+#include "task.h"
+#include "timers.h"
+
 #include "code_utils.h"
 #include "common/logging.hpp"
 #include "mac_frame.h"
@@ -232,6 +236,9 @@ static uint32_t sCslPeriod;
 #endif
 
 static bool sAuto_State_Set = false;
+#if defined(OT_PORT_RX_HOLD_PENDING_MS) && (OT_PORT_RX_HOLD_PENDING_MS > 0)
+static bool sRxHeld; /* asked to sleep, receiver still on, see rxHoldStart() */
+#endif
 static uint8_t sMacAddrReadMode = 1;
 
 //=============================================================================
@@ -806,6 +813,9 @@ otError otPlatRadioReceive(otInstance *aInstance, uint8_t aChannel)
     {
         error = OT_ERROR_NONE;
         sState = OT_RADIO_STATE_RECEIVE;
+#if defined(OT_PORT_RX_HOLD_PENDING_MS) && (OT_PORT_RX_HOLD_PENDING_MS > 0)
+        sRxHeld = false; /* receiving for real: the next sleep is a real one */
+#endif
         if (aChannel != sCurrentChannel)
         {
             sCurrentChannel = aChannel;
@@ -846,6 +856,70 @@ otError otPlatRadioReceive(otInstance *aInstance, uint8_t aChannel)
 static void rxAtRebookAfterTx(void);
 #endif
 
+/* Keep the receiver on after a frame that says more is coming (frame pending
+ * set). OpenThread puts the radio to sleep between that frame and its data
+ * poll; turning the receiver on again after the poll takes a command (2 ms on
+ * RT58X) plus 1-2.4 ms, and the parent sends the next frame 0.3-3 ms after the
+ * poll's ACK. With this the sleep is put off until the poll, or for this many
+ * ms if none comes. 0 = off. */
+#ifndef OT_PORT_RX_HOLD_PENDING_MS
+#define OT_PORT_RX_HOLD_PENDING_MS 0
+#endif
+#if (OT_PORT_RX_HOLD_PENDING_MS > 0)
+static TimerHandle_t sRxHoldTimer;
+static TickType_t    sRxPendingTick; /* when the last such frame was handed over */
+static bool          sRxPending;     /* the last frame had frame pending set */
+
+static void rxHoldTimeout(TimerHandle_t aTimer)
+{
+    OT_UNUSED_VARIABLE(aTimer);
+    OT_NOTIFY(OT_SYSTEM_EVENT_RADIO_HOLD_END);
+}
+
+/* true: the receiver stays on for now */
+static bool rxHoldStart(void)
+{
+    if (!sRxPending || sAuto_State_Set != true ||
+        (TickType_t)(xTaskGetTickCount() - sRxPendingTick) >= pdMS_TO_TICKS(OT_PORT_RX_HOLD_PENDING_MS))
+    {
+        return false;
+    }
+    if (sRxHoldTimer == NULL)
+    {
+        sRxHoldTimer = xTimerCreate("rx_hold", pdMS_TO_TICKS(OT_PORT_RX_HOLD_PENDING_MS), pdFALSE, NULL, rxHoldTimeout);
+    }
+    if (sRxHoldTimer == NULL || xTimerReset(sRxHoldTimer, 0) != pdPASS)
+    {
+        return false; /* nothing would turn it off again */
+    }
+    sRxPending = false; /* once for each such frame */
+    sRxHeld    = true;
+    return true;
+}
+
+/* OT task: the time is over. Off, if the radio is still meant to sleep. */
+static void rxHoldEnd(void)
+{
+    if (!sRxHeld)
+    {
+        return;
+    }
+    if (otRadio_var.pTxFrame != NULL && xTimerReset(sRxHoldTimer, 0) == pdPASS)
+    {
+        return; /* sending: look again later */
+    }
+    sRxHeld = false;
+    if (sState == OT_RADIO_STATE_SLEEP && sAuto_State_Set != false)
+    {
+        lmac15p4_auto_state_set(false);
+        sAuto_State_Set = false;
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1) && OT_PORT_RX_AT_REBOOK_ON_SLEEP
+        rxAtRebookAfterTx(); /* as in otPlatRadioSleep() */
+#endif
+    }
+}
+#endif
+
 otError otPlatRadioSleep(otInstance *aInstance)
 {
     OT_UNUSED_VARIABLE(aInstance);
@@ -856,6 +930,12 @@ otError otPlatRadioSleep(otInstance *aInstance)
     {
         error  = OT_ERROR_NONE;
         sState = OT_RADIO_STATE_SLEEP;
+#if (OT_PORT_RX_HOLD_PENDING_MS > 0)
+        if (sRxHeld || rxHoldStart())
+        {
+            return error; /* rxHoldEnd() turns it off */
+        }
+#endif
         /* Disable RX, and enter sleep*/
         if (sAuto_State_Set != false)
         {
@@ -1519,6 +1599,106 @@ static void cslTrackFrame(const otRadioFrame *aFrame)
     sCslTrackUsed++;
 }
 
+/* CSL window by the time since the last sync (OT_PORT_CSL_WINDOW_ADAPT, for a
+ * window the MCU opens). OpenThread books one wide enough for a long gap; the
+ * port opens it later and closes it earlier when the child's clock had little
+ * time to go wrong. Each side of the sample time gets
+ *     MIN_US + gap * PPM, at most MAX_US.
+ * ot_alarm.c asks here for the time of every microsecond alarm. */
+#if (OT_PORT_CSL_WINDOW_ADAPT == 1)
+#if defined(OT_PORT_RECEIVE_TIMING) && (OT_PORT_RECEIVE_TIMING == 1)
+#error "OT_PORT_CSL_WINDOW_ADAPT is for windows the MCU opens, not receive-at"
+#endif
+#define CSL_WINDOW_NEAR_US  40000UL /* an alarm this near a sample time is the window's */
+#define CSL_WINDOW_QUIET_MS 30      /* a frame this recent: leave the closing to OpenThread */
+static TickType_t sCslRxTick; /* the last frame handed over */
+static bool       sCslRxSeen;
+static uint32_t   sCslWinLater, sCslWinClosed, sCslWinKept;
+
+static uint32_t cslWindowSide(uint32_t aSample)
+{
+    int32_t  gap  = (int32_t)(aSample - sCslSyncCor);
+    uint64_t side = OT_PORT_CSL_WINDOW_MIN_US;
+
+    if (gap > 0)
+    {
+        side += (uint64_t)gap * OT_PORT_CSL_WINDOW_PPM / 1000000;
+    }
+    return side > OT_PORT_CSL_WINDOW_MAX_US ? OT_PORT_CSL_WINDOW_MAX_US : (uint32_t)side;
+}
+
+/* aFire: the time OpenThread wants the alarm. Moved when it is the start or
+ * the end of a CSL window that may be shorter. */
+otPortCslWindowMove_t otPortCslWindowAlarm(uint32_t aNow, uint32_t *aFire)
+{
+    int32_t per = (int32_t)(sCslPeriod * OT_US_PER_TEN_SYMBOLS);
+
+    if (per == 0 || !sCslSyncValid || otRadio_var.pTxFrame != NULL)
+    {
+        return OT_PORT_CSL_WINDOW_NONE;
+    }
+    int32_t before = (int32_t)(sCslSampleTime - *aFire) % per; /* up to the next sample time */
+
+    if (before < 0)
+    {
+        before += per;
+    }
+    int32_t after = per - before; /* since the previous one */
+
+    if (sState == OT_RADIO_STATE_SLEEP && sAuto_State_Set == false && before < per / 2 &&
+        before < (int32_t)CSL_WINDOW_NEAR_US)
+    {
+        uint32_t sample = *aFire + (uint32_t)before;
+        int32_t  lead   = (int32_t)(cslWindowSide(sample) + OT_PORT_CSL_WINDOW_OPEN_US);
+
+        if (lead < before)
+        {
+            *aFire = sample - (uint32_t)lead;
+            return OT_PORT_CSL_WINDOW_OPEN;
+        }
+    }
+    else if (sState == OT_RADIO_STATE_RECEIVE && after < per / 2 && after < (int32_t)CSL_WINDOW_NEAR_US)
+    {
+        uint32_t sample = *aFire - (uint32_t)after;
+        int32_t  close  = (int32_t)(cslWindowSide(sample) + OT_PORT_CSL_WINDOW_CLOSE_US);
+
+        if (close < after && (int32_t)(sample + (uint32_t)close - aNow) > 0)
+        {
+            *aFire = sample + (uint32_t)close;
+            return OT_PORT_CSL_WINDOW_CLOSE;
+        }
+    }
+    return OT_PORT_CSL_WINDOW_NONE;
+}
+
+/* OT task: the shorter window opens / is over */
+void otPortCslWindowDone(otPortCslWindowMove_t aMove)
+{
+    bool quiet = !sCslRxSeen || (TickType_t)(xTaskGetTickCount() - sCslRxTick) >= pdMS_TO_TICKS(CSL_WINDOW_QUIET_MS);
+    bool empty;
+
+    if (aMove == OT_PORT_CSL_WINDOW_OPEN)
+    {
+        sCslWinLater++;
+        return;
+    }
+    OT_ENTER_CRITICAL();
+    empty = utils_dlist_empty(&otRadio_var.rxFrameList);
+    OT_EXIT_CRITICAL();
+    /* not while sending, nor after a frame: a poll, a fragment or our answer
+     * may be next. sState stays: OpenThread still counts the window as open and
+     * puts the radio to sleep itself at its end. */
+    if (sState != OT_RADIO_STATE_RECEIVE || sAuto_State_Set != true || otRadio_var.pTxFrame != NULL || !quiet || !empty)
+    {
+        sCslWinKept++;
+        return;
+    }
+    lmac15p4_auto_state_set(false);
+    sAuto_State_Set = false;
+    sCslWinClosed++;
+}
+#endif
+
 #if defined(CONFIG_BUILD_COMPONENT_CLI)
 static int cli_cmd_csltrack(int argc, char **argv, cb_shell_out_t log_out, void *pExtra)
 {
@@ -1556,6 +1736,10 @@ static int cli_cmd_csltrack(int argc, char **argv, cb_shell_out_t log_out, void 
             log_out(" %3u %u\r\n", (unsigned)r->len, (unsigned)r->used);
         }
     }
+#if (OT_PORT_CSL_WINDOW_ADAPT == 1)
+    log_out("csl window: opened later %lu, closed earlier %lu, kept %lu\r\n", (unsigned long)sCslWinLater,
+            (unsigned long)sCslWinClosed, (unsigned long)sCslWinKept);
+#endif
     log_out("csl track: %s, frames %lu, used %lu", sCslTrackOn ? "on" : "off", (unsigned long)sCslTrackN,
             (unsigned long)sCslTrackUsed);
     log_out(", correction %ld ppb, asleep %ld ppb\r\n", (long)otPortRtcPpbGet(), (long)otPortRtcSleepPpbGet());
@@ -2205,6 +2389,12 @@ void ot_radioTask(ot_system_event_t trxEvent)
     otRadio_rxFrame_t *pframe;
     otRadioFrame        *txframe;
 
+#if (OT_PORT_RX_HOLD_PENDING_MS > 0)
+    if (OT_SYSTEM_EVENT_RADIO_HOLD_END & trxEvent)
+    {
+        rxHoldEnd();
+    }
+#endif
     if (!(OT_SYSTEM_EVENT_RADIO_ALL_MASK & trxEvent)) 
     {
         return;
@@ -2263,6 +2453,14 @@ void ot_radioTask(ot_system_event_t trxEvent)
         {
 #if OPENTHREAD_CONFIG_MAC_CSL_RECEIVER_ENABLE && OT_PORT_CSL_CLOCK_TRACK
             cslTrackFrame(&pframe->frame);
+#endif
+#if (OT_PORT_CSL_WINDOW_ADAPT == 1)
+            sCslRxTick = xTaskGetTickCount();
+            sCslRxSeen = true;
+#endif
+#if (OT_PORT_RX_HOLD_PENDING_MS > 0)
+            sRxPending     = pframe->frame.mLength > 2 && (pframe->frame.mPsdu[0] & 0x10) != 0;
+            sRxPendingTick = xTaskGetTickCount();
 #endif
             otPlatRadioReceiveDone(otRadio_var.aInstance, &pframe->frame, OT_ERROR_NONE);
 

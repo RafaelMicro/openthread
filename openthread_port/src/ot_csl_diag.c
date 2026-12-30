@@ -26,6 +26,26 @@
 #include "lmac15p4.h"
 #include "hosal_crypto_aes.h"
 
+#if defined(CONFIG_SOC_SERIES_RT58X)
+/* RT58X: the RCO calibration is in the PMU, with the same field names in the
+ * target and result registers. It has no register for the trim the calibration
+ * found; the trim set by hand (pmu_rco32k: rn_32k, c_32k) is shown in its place. */
+typedef pmu_cal32k_r0_t rco32k_result0_t;
+typedef union {
+    struct {
+        uint32_t tune_fine_cal32k   : 11; /* rn_32k */
+        uint32_t reserved11         : 13;
+        uint32_t tune_coarse_cal32k : 3;  /* c_32k */
+        uint32_t reserved27         : 5;
+    } bit;
+    uint32_t reg;
+} rco32k_result1_t;
+#define RCO32K_CAL     PMU
+#define cal32k_cfg0    pmu_cal32k_cfg0
+#define cal32k_result0 pmu_cal32k_result0
+#define cal32k_result1 pmu_rco32k
+#endif
+
 /* "csltime tx": what runs while otPlatRadioTransmit prepares and sends a
  * frame: context switches, AES hardware calls, every RF command. Times are us
  * from the transmit call, from the CPU cycle counter. */
@@ -807,6 +827,11 @@ static void rco_sample(void) {
     rco32k_result0_t res = {.reg = r0};
     rco32k_result1_t r1 = {.reg = RCO32K_CAL->cal32k_result1.reg};
 
+#if defined(CONFIG_SOC_SERIES_RT58X)
+    /* undocumented here: on RT584 the word after result 0 is the trim found;
+     * kept for every sleep, to compare with that sleep's error ("rco": fine) */
+    s_slp.w_fine = (uint8_t)PMU->pmu_reserved5c;
+#endif
     if (!res.bit.est_32k_result_valid || res.bit.est_32k_result == 0) {
         s_slp.rco_invalid++;
         return;
@@ -991,8 +1016,21 @@ void __wrap_lpm_enter_low_power_mode(void) {
     }
     s_slp.planned_ms += s_expected * portTICK_PERIOD_MS;
     clk_awake_end();
-    __real_lpm_enter_low_power_mode();
+#if defined(CONFIG_SOC_SERIES_RT58X)
+    /* RT58X: with the tracking off the calibration gives no estimate by
+     * itself. Measure the RCO against the crystal while awake: started at the
+     * wake-up, read here, just before the sleep it is to be compared with (not
+     * valid after a wake-up shorter than the measurement). It only counts, the
+     * trim is not touched. */
     rco_sample();
+    RCO32K_CAL->pmu_cal32k_cfg1.bit.cfg_32k_est_en = 0;
+#endif
+    __real_lpm_enter_low_power_mode();
+#if defined(CONFIG_SOC_SERIES_RT58X)
+    RCO32K_CAL->pmu_cal32k_cfg1.bit.cfg_32k_est_en = 1;
+#else
+    rco_sample();
+#endif
 
     /* interrupts are still disabled: what woke the MCU is still pending */
     bool any = false;

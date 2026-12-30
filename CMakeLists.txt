@@ -218,11 +218,15 @@ add_compile_options(
 # openthread/CMakeLists.txt would hide a value set here (policy CMP0126).
 add_compile_options(-DOPENTHREAD_PLATFORM_CORE_CONFIG_FILE="ot_sed_cfg.h")
 
-# RT584H / RT584HA4 / RT584L / RT584LC4 on 2.4 GHz: the only family with
-# measured sleep values so far (on RT584L)
+# The 2.4 GHz chip families of ot_sed_cfg.h (Sub-GHz is RF1301):
+#   RT584: RT584H / RT584HA4 / RT584L / RT584LC4    RT58X: RT582 / RT583
 set(OT_PORT_RT584_24G FALSE)
-if(CONFIG_SOC_SERIES_RT584 AND NOT CONFIG_SOC_RF1301 AND NOT CONFIG_OT_BAND_SUBG_915)
+if(CONFIG_SOC_RT584H OR CONFIG_SOC_RT584HA4 OR CONFIG_SOC_RT584L OR CONFIG_SOC_RT584LC4)
     set(OT_PORT_RT584_24G TRUE)
+endif()
+set(OT_PORT_RT58X_24G FALSE)
+if(CONFIG_SOC_RT582 OR CONFIG_SOC_RT583)
+    set(OT_PORT_RT58X_24G TRUE)
 endif()
 
 # Switches read by ot_sed_cfg.h:
@@ -244,10 +248,10 @@ if(CONFIG_OT_CSL_SLEEPY_CHILD)
                         -DOT_PORT_SSED_TUNING=${OT_PORT_SSED_TUNING}
                         -DOT_PORT_SED_TUNING=${OT_PORT_SED_TUNING})
 
-    # csltrack (SSED) and msalarm (SED) need the length of every sleep. Only
-    # RT584 turns them on so far: elsewhere the port has no
-    # __wrap_vTaskStepTick and the link would fail.
-    if(OT_PORT_RT584_24G AND CONFIG_HOSAL_SOC_IDLE_SLEEP
+    # csltrack (SSED) and msalarm (SED) need the length of every sleep: RT584
+    # and the RT58X family link with the vTaskStepTick wrapper. The same rule is
+    # OT_PORT_STEP_TICK_WRAP in ot_sed_cfg.h, where ot_alarm.c defines it.
+    if((OT_PORT_RT584_24G OR OT_PORT_RT58X_24G) AND CONFIG_HOSAL_SOC_IDLE_SLEEP
        AND (OT_PORT_SSED_TUNING OR OT_PORT_SED_TUNING))
         sdk_add_link_options(-Wl,--wrap=vTaskStepTick)
     endif()

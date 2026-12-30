@@ -73,6 +73,8 @@ typedef enum _ot_system_event {
     OT_SYSTEM_EVENT_ALARM_ALL_MASK = OT_SYSTEM_EVENT_ALARM_MS_EXPIRED
                                      | OT_SYSTEM_EVENT_ALARM_US_EXPIRED,
 
+    OT_SYSTEM_EVENT_RADIO_HOLD_END = 0x00000008, /* OT_PORT_RX_HOLD_PENDING_MS */
+
     OT_SYSTEM_EVENT_UART_TXR = 0x00000010,
     OT_SYSTEM_EVENT_UART_TXD = 0x00000020,
     OT_SYSTEM_EVENT_UART_RXD = 0x00000040,
@@ -180,6 +182,16 @@ void ot_alarmInit(void);
 
 /* Radio clock drift compensation (ot_alarm.c, OT_PORT_RTC_PPB): ppb > 0 =
  * the radio RTC runs fast. OpenThread only sees corrected time. */
+/* CSL window by the time since the last sync (OT_PORT_CSL_WINDOW_ADAPT,
+ * ot_radio.c): what was done to a microsecond alarm */
+typedef enum {
+    OT_PORT_CSL_WINDOW_NONE,  /* not a window's, or not shorter */
+    OT_PORT_CSL_WINDOW_OPEN,  /* start, moved later */
+    OT_PORT_CSL_WINDOW_CLOSE, /* end, an earlier one is put before it */
+} otPortCslWindowMove_t;
+otPortCslWindowMove_t otPortCslWindowAlarm(uint32_t aNow, uint32_t* aFire);
+void                  otPortCslWindowDone(otPortCslWindowMove_t aMove);
+
 uint32_t otPortRtcRawToCor(uint32_t raw);
 uint32_t otPortRtcCorToRaw(uint32_t cor);
 uint32_t otPortRtcRawNow(void);

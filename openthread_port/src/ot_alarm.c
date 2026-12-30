@@ -434,7 +434,14 @@ static void otPlatALarm_usTimerCallback() {
 }
 #endif
 
+#if defined(OT_PORT_RCO_TRACK_OFF) && (OT_PORT_RCO_TRACK_OFF == 1) && defined(CONFIG_SOC_SERIES_RT58X)
+static void ot_rcoTrackOff(void);
+#endif
+
 void ot_alarmInit(void) {
+#if defined(OT_PORT_RCO_TRACK_OFF) && (OT_PORT_RCO_TRACK_OFF == 1) && defined(CONFIG_SOC_SERIES_RT58X)
+    ot_rcoTrackOff();
+#endif
     otAlarm_timerHandle = xTimerCreate("ot_timer", 1, pdFALSE,
                                        (void*)otAlarm_timerHandle,
                                        otPlatALarm_msTimerCallback);
@@ -471,6 +478,13 @@ void ot_alarmInit(void) {
 #endif
 }
 
+#if (OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE == 1) && (OT_PORT_CSL_WINDOW_ADAPT == 1)
+static otPortCslWindowMove_t s_win_move; /* the alarm set now was moved */
+static uint32_t              s_win_at;   /* to this time */
+static uint32_t              s_win_ot;   /* the time OpenThread asked for */
+static bool usAlarmWindow(otInstance* aInstance);
+#endif
+
 void ot_alarmTask(ot_system_event_t sevent) {
     if (!(OT_SYSTEM_EVENT_ALARM_ALL_MASK & sevent)) {
         return;
@@ -488,6 +502,9 @@ void ot_alarmTask(ot_system_event_t sevent) {
     if (OT_SYSTEM_EVENT_ALARM_US_EXPIRED & sevent) {
 #ifdef SLOWCAL
         slowcal_sample();
+#endif
+#if (OT_PORT_CSL_WINDOW_ADAPT == 1)
+        if (!usAlarmWindow(otrGetInstance()))
 #endif
         otPlatAlarmMicroFired(otrGetInstance());
     }
@@ -702,14 +719,17 @@ void otPortRtcSleepNote(uint32_t us) {
     __set_PRIMASK(primask);
 }
 
-/* only with idle sleep: FreeRTOS has no vTaskStepTick otherwise */
-#if (OT_PORT_SLEEP_NOTE == 1)
 /* The tickless idle steps the tick count by the time it slept: the one place
- * that knows the sleep's length. Hooked with --wrap (CMakeLists.txt). */
+ * that knows the sleep's length. Hooked with --wrap, which the build adds
+ * exactly when OT_PORT_STEP_TICK_WRAP is 1 (ot_sed_cfg.h, CMakeLists.txt);
+ * with neither csltrack nor msalarm built in, it only passes the call on. */
+#if (OT_PORT_STEP_TICK_WRAP == 1)
 void __real_vTaskStepTick(TickType_t xTicksToJump);
 
 void __wrap_vTaskStepTick(TickType_t xTicksToJump) {
+#if (OT_PORT_SLEEP_NOTE == 1)
     otPortRtcSleepNote((uint32_t)xTicksToJump * portTICK_PERIOD_MS * 1000UL);
+#endif
     __real_vTaskStepTick(xTicksToJump);
 }
 #endif
@@ -757,8 +777,13 @@ void ot_alarmMicroDebug(uint32_t* target, uint8_t* arms, bool* last_awake) {
     *last_awake = s_dbg_awake;
 }
 
+#if (OT_PORT_CSL_WINDOW_ADAPT == 1)
+/* the alarm as set, below; OpenThread's calls pass the CSL window first */
+static void usAlarmStartAt(otInstance* aInstance, uint32_t aT0, uint32_t aDt) {
+#else
 void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0,
                              uint32_t aDt) {
+#endif
     OT_UNUSED_VARIABLE(aInstance);
     #if defined(CONFIG_SOC_SERIES_RT58X)
     timern_t* TIMER = TIMER3;
@@ -843,8 +868,45 @@ void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0,
     }
 }
 
+#if (OT_PORT_CSL_WINDOW_ADAPT == 1)
+void otPlatAlarmMicroStartAt(otInstance* aInstance, uint32_t aT0, uint32_t aDt) {
+    s_win_ot = aT0 + aDt;
+    s_win_at = s_win_ot;
+    s_win_move = otPortCslWindowAlarm((uint32_t)otPlatTimeGet(), &s_win_at);
+    if (s_win_move == OT_PORT_CSL_WINDOW_NONE) {
+        usAlarmStartAt(aInstance, aT0, aDt);
+    } else {
+        usAlarmStartAt(aInstance, s_win_at, 0);
+    }
+}
+
+/* The alarm went off. true: it is not OpenThread's yet (early wake-up before a
+ * moved time, or the earlier end of a window) and is set again. */
+static bool usAlarmWindow(otInstance* aInstance) {
+    otPortCslWindowMove_t move = s_win_move;
+
+    if (move == OT_PORT_CSL_WINDOW_NONE) {
+        return false;
+    }
+    if ((int32_t)(s_win_at - (uint32_t)otPlatTimeGet()) > 0) {
+        usAlarmStartAt(aInstance, s_win_at, 0);
+        return true;
+    }
+    s_win_move = OT_PORT_CSL_WINDOW_NONE;
+    otPortCslWindowDone(move);
+    if (move == OT_PORT_CSL_WINDOW_CLOSE) {
+        usAlarmStartAt(aInstance, s_win_ot, 0); /* OpenThread's own end */
+        return true;
+    }
+    return false;
+}
+#endif
+
 void otPlatAlarmMicroStop(otInstance* aInstance) {
     OT_UNUSED_VARIABLE(aInstance);
+#if (OT_PORT_CSL_WINDOW_ADAPT == 1)
+    s_win_move = OT_PORT_CSL_WINDOW_NONE;
+#endif
     #if defined(CONFIG_SOC_SERIES_RT58X)
     timern_t* TIMER = TIMER3;
     #elif defined(CONFIG_SOC_SERIES_RT584)
@@ -928,4 +990,53 @@ const sh_cmd_t g_cli_cmd_msalarm STATIC_CLI_CMD_ATTRIBUTE = {
     .pDescription = "millisecond alarm sleep correction (msalarm [on|off|clear|precise on|off])",
     .cmd_exec     = cli_cmd_msalarm,
 };
+#endif
+
+/* ---- RT58X: RCO tracking off (OT_PORT_RCO_TRACK_OFF, ot_sed_cfg.h) ----
+ * The radio clock counts on the 40 kHz RCO while the chip sleeps, and the RCO
+ * calibration (rco40k_analog_calibration, system_mcu.c) keeps trimming it while
+ * the chip is awake, so every sleep may start from another trim. Freeze the
+ * trim once the calibration has locked: the sleep rate stays one value. With
+ * the diagnostics (OT_PORT_CSL_DIAG) "rcotrack [on|off]" shows the state and
+ * switches the tracking at run time. */
+#if defined(OT_PORT_RCO_TRACK_OFF) && (OT_PORT_RCO_TRACK_OFF == 1) && defined(CONFIG_SOC_SERIES_RT58X)
+static uint32_t s_rco_lock_polls;  /* polls until the calibration was locked */
+static bool     s_rco_locked;      /* it was locked when the tracking went off */
+
+static void ot_rcoTrackOff(void) {
+    for (s_rco_lock_polls = 0; s_rco_lock_polls < 2000000UL; s_rco_lock_polls++) {
+        if (PMU->pmu_cal32k_result0.bit.cal32k_lock == 1) {
+            break;
+        }
+    }
+    s_rco_locked = (PMU->pmu_cal32k_result0.bit.cal32k_lock == 1);
+    PMU->pmu_cal32k_cfg1.bit.cfg_cal32k_track_en = 0;
+}
+
+#if defined(CONFIG_BUILD_COMPONENT_CLI) && defined(OT_PORT_CSL_DIAG) && (OT_PORT_CSL_DIAG == 1)
+#include "cli.h"
+
+static int cli_cmd_rcotrack(int argc, char** argv, cb_shell_out_t log_out, void* pExtra) {
+    (void)pExtra;
+    if (argc > 1 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        PMU->pmu_cal32k_cfg1.bit.cfg_cal32k_track_en = strcmp(argv[1], "on") == 0;
+    }
+    pmu_cal32k_r0_t r0 = PMU->pmu_cal32k_result0;
+    /* the shell passes at most 3 arguments through */
+    log_out("rco tracking %s, lock %u, at boot %u",
+            PMU->pmu_cal32k_cfg1.bit.cfg_cal32k_track_en ? "on" : "off",
+            (unsigned)r0.bit.cal32k_lock, (unsigned)s_rco_locked);
+    log_out(" (%lu polls), est %lu valid %u", (unsigned long)s_rco_lock_polls,
+            (unsigned long)r0.bit.est_32k_result, (unsigned)r0.bit.est_32k_result_valid);
+    log_out(", calibration %s, 0x5C %08lx\r\n", PMU->pmu_cal32k_cfg0.bit.cfg_cal32k_en ? "on" : "off",
+            (unsigned long)PMU->pmu_reserved5c);
+    return 0;
+}
+
+const sh_cmd_t g_cli_cmd_rcotrack STATIC_CLI_CMD_ATTRIBUTE = {
+    .pCmd_name    = "rcotrack",
+    .pDescription = "RT58X RCO calibration tracking (rcotrack [on|off])",
+    .cmd_exec     = cli_cmd_rcotrack,
+};
+#endif
 #endif
